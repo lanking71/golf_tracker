@@ -64,6 +64,7 @@ a = Analysis(
         'PySide6.QtCore',
         'PySide6.QtGui',
         'PySide6.QtWidgets',
+        'PySide6.QtNetwork',  # 통신 서버 (src/protocol_server.py)
     ],
     hookspath=[],
     hooksconfig={},
@@ -81,7 +82,8 @@ a = Analysis(
         'PySide6.QtQuickControls2',
         'PySide6.QtMultimedia',
         'PySide6.QtMultimediaWidgets',
-        'PySide6.QtNetwork',
+        # 28단계 수정: QtNetwork는 빼면 안 된다 (17단계부터 통신 서버 src/protocol_server.py가 QTcpServer를 쓴다.
+        # 예전 exe는 이 줄 때문에 실행하자마자 'No module named PySide6.QtNetwork'로 꺼졌다).
         'PySide6.QtNetworkAuth',
         'PySide6.QtPdf',
         'PySide6.QtPdfWidgets',
@@ -136,3 +138,10 @@ exe = EXE(
     entitlements_file=None,
     icon=os.path.join(ROOT_DIR, 'assets', 'icon.ico'),
 )
+
+# 28단계: exe 옆에 시뮬레이터 실행 파일(run_sim.bat)을 함께 둔다.
+# run_sim.bat은 같은 폴더의 exe를 "--ui --sim"(화면 + 시뮬레이터 모드)으로 실행한다.
+# 게임 개발자에게는 dist 폴더의 볼트래커.exe와 run_sim.bat을 함께 압축해서 전달한다 (셋팅설명.md 참고).
+import shutil  # noqa: E402
+
+shutil.copyfile(os.path.join(ROOT_DIR, 'packaging', 'run_sim.bat'), os.path.join(DISTPATH, 'run_sim.bat'))

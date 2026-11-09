@@ -1,4 +1,4 @@
-# 메인 컨트롤 ↔ 비전 엔진 통신 규격 (v2.5)
+# 메인 컨트롤 ↔ 비전 엔진 통신 규격 (v2.6)
 
 **메인 컨트롤(Flutter 등) 개발자에게 전달하는 문서입니다. 이 문서만 보면 연동할 수 있습니다.**
 
@@ -9,7 +9,12 @@
 1. 컨트롤이 엔진 PC의 **TCP 9000번 포트**에 접속한다. (엔진이 서버)
 2. 엔진이 `HELLO`와 현재 `STATUS`를 보낸다.
 3. 컨트롤이 `ALIGN` → `SET_ADDR` → `INIT` → `ADD` 순서로 명령을 보낸다.
-4. 공이 움직이면 엔진이 `TRACK START` → `STATUS`(실시간 좌표) → `RESULT`(거리·속도·궤적)를 보낸다.
+4. 공이 움직이면 엔진이 `TRACK START` → `TRACK LAUNCH`(출발 속도·방향) → `STATUS`(실시간 좌표) → `RESULT`(거리·속도·궤적)를 보낸다.
+
+**2.6에서 바뀐 것 (기존 필드·명령은 그대로라 2.5용 코드도 동작합니다)**
+- `HELLO`에 매트 크기 `mat_w_mm`, `mat_h_mm`와 시뮬레이터 여부 `sim` 추가
+- 이벤트 `TRACK` `event:"LAUNCH"` (출발 속도·방향) 추가, `RESULT`에 `launch_speed`, `launch_angle` 추가
+- **시뮬레이터 모드**: 카메라·매트 없이 가상 퍼팅으로 같은 메시지를 받을 수 있음. 명령 `SIM_PUTT`, `SIM_PLACE`, `SIM_REMOVE` 추가 (아래 "시뮬레이터 모드" 절)
 
 메시지는 전부 **한 줄짜리 JSON**입니다. 아래 "연동 예제(Dart)"를 그대로 시작점으로 쓰시면 됩니다.
 
@@ -26,9 +31,23 @@
 |---|---|
 | 좌표 `x`, `y` | **mm**. 원점은 매트 **좌상단**, x는 오른쪽(가로), y는 아래쪽(세로) |
 | 거리 `dist`, `distance_mm` | mm |
-| 속도 `speed`, `avg_speed`, `max_speed` | mm/초 |
+| 속도 `speed`, `avg_speed`, `max_speed`, `launch_speed` | mm/초 |
+| 방향 `angle`, `launch_angle` | 도. 아래 그림 참고 (2.6) |
 | 시간 `t`, `duration` | 초 (추적 시작을 0으로 센 경과 시간) |
 | 시각 `ts` | epoch **밀리초** (1970-01-01 기준, 정수) |
+
+### 방향(각도) 기준 (2.6)
+`TRACK LAUNCH`의 `angle`, `RESULT`의 `launch_angle`, `SIM_PUTT`의 `angle`은 모두 같은 기준입니다.
+```
+   매트 좌상단 (0,0) ──────────────► +x (매트 긴 쪽, 컵 방향) = 0도
+        │                  -10도 ↗
+        │        공 ●────────────► 0도
+        │                  +10도 ↘
+        ▼
+       +y (아래쪽)               90도 = 정확히 아래쪽, -90도 = 정확히 위쪽
+```
+- +x(오른쪽, 컵 방향) = **0도**, 아래쪽(+y)으로 휘면 **+ 값**, 위쪽으로 휘면 **- 값**입니다. 범위는 -180 ~ 180도.
+- 수학의 `atan2(dy, dx)`를 도(degree)로 바꾼 값과 같습니다 (y가 아래쪽이 +인 화면 좌표 기준).
 
 ### 요청과 응답 짝짓기: `id`
 어떤 명령이든 `"id"`(숫자 또는 문자열)를 붙이면 **응답에 그대로 되돌아옵니다**. 명령을 연달아 보내도 어느 응답이 어느 명령의 것인지 알 수 있습니다.
@@ -40,7 +59,7 @@
 
 ### 응답과 이벤트 구분하기
 - 메시지에 **`id`가 있으면 내가 보낸 명령의 응답**, **없으면 엔진이 먼저 보낸 이벤트**입니다.
-- 이벤트: `HELLO`, `STATUS`(실시간), `TRACK`, `CAMERA`, `ADDR`(`event` 필드가 있는 것), `RESULT`(`result` 필드가 없는 것)
+- 이벤트: `HELLO`, `STATUS`(실시간), `TRACK`(`START`/`LAUNCH`/`CANCEL`), `CAMERA`, `ADDR`, `INIT`(`event` 필드가 있는 것), `RESULT`(`result` 필드가 없는 것)
 - 응답은 `result`가 `"OK"`/`"NG"`입니다 (`PING`→`PONG`, 오류→`ERROR` 제외).
 
 ## 연동 예제 (Dart)
@@ -315,6 +334,9 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점과 궤적을 지
 - 응답: `{"cmd":"AUTO","result":"OK","enabled":false,"start_zone":{...}|null}`. 엔진 설정 파일에 저장되어 다시 켜도 유지됩니다.
 - `enabled`를 빼면 지금 값만 알려 줍니다. `true`/`false`가 아니면 NG `bad_value`.
 
+### SIM_PUTT / SIM_PLACE / SIM_REMOVE: 가상 퍼팅 (2.6, 시뮬레이터 모드에서만)
+아래 "시뮬레이터 모드" 절을 보세요. 진짜 모드(카메라)에서 보내면 `{"cmd":"SIM_PUTT","result":"NG","reason":"not_sim"}`처럼 거절됩니다.
+
 ### PING: 연결 확인
 ```json
 {"cmd":"PING"}
@@ -325,11 +347,15 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점과 궤적을 지
 
 ### HELLO: 접속 인사
 ```json
-{"cmd":"HELLO","version":"2.5","state":"IDLE","calibrated":true,"camera":"OK","profile":"practice_lime",
+{"cmd":"HELLO","version":"2.6","state":"IDLE","calibrated":true,"camera":"OK","profile":"practice_lime",
  "frame_w":1440,"frame_h":810,
- "holes":[{"id":1,"x_mm":2885.6,"y_mm":94.1},{"id":2,"x_mm":2895.0,"y_mm":486.2},{"id":3,"x_mm":2893.5,"y_mm":879.8}]}
+ "holes":[{"id":1,"x_mm":2885.6,"y_mm":94.1},{"id":2,"x_mm":2895.0,"y_mm":486.2},{"id":3,"x_mm":2893.5,"y_mm":879.8}],
+ "auto":true,"start_zone":{"x_mm":373.2,"y_mm":512.1,"radius_mm":300.0},
+ "mat_w_mm":3003,"mat_h_mm":1000,"sim":false}
 ```
 - 접속 직후 그 컨트롤에게 1번 보내고, 바로 뒤에 현재 `STATUS`도 보냅니다.
+- `mat_w_mm`, `mat_h_mm` (2.6 추가): 측정 영역(매트)의 가로·세로 크기(mm). 좌표 `x`는 0~`mat_w_mm`, `y`는 0~`mat_h_mm` 범위입니다. 게임 화면의 그린 크기를 이 값으로 맞추세요 (게임 설정값에 매트 크기를 따로 넣지 않아도 됩니다).
+- `sim` (2.6 추가): `true`면 **시뮬레이터 모드**(진짜 퍼팅이 아니라 가상 퍼팅)입니다. 게임 화면에 "시뮬레이터" 표시를 띄우거나, 개발용 단축키(`SIM_PUTT`)를 켜는 데 쓰세요.
 - `version`: 프로토콜 버전. 새 명령·필드가 호환되게 추가되면 끝자리(2.2 → 2.3), 호환되지 않게 바뀌면 앞자리가 올라갑니다.
 - `calibrated`: 엔진에 저장된 캘리브레이션이 있는지. `true`이면 `ALIGN`을 `use_saved`로 보내 바로 쓸 수 있습니다.
 - `profile`: 지금 활성화된 공 검출 프로필의 `key` (`PROFILE` 명령 참고).
@@ -401,6 +427,17 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점과 궤적을 지
 - `ARMED`에서 공이 움직여 `TRACKING`이 된 순간 1번 옵니다. `STATUS(TRACKING)`보다 먼저 옵니다.
 - `ts`: 추적 시작 시각 (epoch 밀리초). 공이 **마지막으로 가만히 있던 프레임**의 시각이라, 스윙 직후의 출발 시각을 정확히 알 수 있습니다.
 
+### TRACK LAUNCH: 출발 속도·방향 (2.6)
+```json
+{"cmd":"TRACK","event":"LAUNCH","speed":1520.3,"angle":1.8}
+```
+- `TRACK START` 뒤, 출발 후 약 **0.12초**(엔진 설정 `protocol.launch_window_s`) 동안의 궤적 점으로 계산해서 **계산되는 즉시 1번** 보냅니다 (보통 `TRACK START` 0.13~0.15초 뒤).
+- `speed`: 출발 속도(mm/초), `angle`: 출발 방향(도, 위 "방향(각도) 기준" 그림).
+- **쓰임새**: 게임이 실제 매트보다 긴 가상 그린을 쓸 때, 공이 매트 끝에 닿기를 기다리지 않고 이 값으로 바로 게임 쪽 물리 계산을 시작할 수 있습니다.
+- 계산 방법: 출발 직후 점들에 직선을 맞춘 속도 + 마찰로 줄어든 만큼 보정. 시뮬레이터에서 친 값과 비교하면 빠른 퍼팅(1.5m/s 이상)은 약 1~2%, 느린 퍼팅(1m/s 아래)은 약 6% 안 오차입니다 (화면 픽셀 흔들림 때문). 방향은 약 1도 안.
+- 0.12초가 되기 전에 추적이 끝나면(아주 짧게 굴러감) 있는 점으로 계산해서 `RESULT` 바로 앞에 보냅니다. 점이 모자라 계산을 못 하면 보내지 않습니다.
+- **주의: `LAUNCH` 뒤에 `TRACK CANCEL`이 올 수 있습니다** (퍼터로 공을 살짝 건드려 자리를 고친 경우. 자동 흐름 절 참고). **점수·결과는 반드시 `RESULT`로 매기세요.** `LAUNCH`는 "출발했다"는 빠른 알림일 뿐 퍼팅이 확정됐다는 뜻이 아닙니다.
+
 ### CAMERA: 카메라 영상 수신 상태 변화
 ```json
 {"cmd":"CAMERA","event":"LOST"}
@@ -420,9 +457,10 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점과 궤적을 지
 
 ### RESULT: 추적 결과
 ```json
-{"cmd":"RESULT","reason":"STOP","ts":1730728514001,
+{"cmd":"RESULT","reason":"STOP","hole":null,"ts":1730728514001,
  "start":[1125.6,1137.6],"stop":[1852.5,1144.8],
  "distance_mm":727.0,"duration":0.7,"avg_speed":1038.5,"max_speed":1061.1,"straightness":1.0,
+ "launch_speed":1210.4,"launch_angle":0.6,
  "fields":["x","y","t","dist","speed"],
  "points":[[1125.6,1137.6,0.0,0.0,0.0],
            [1170.2,1139.0,0.05,44.6,892.1],
@@ -435,6 +473,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점과 궤적을 지
   - `HOLE_IN`일 때 `stop`(끝 위치)은 **컵 중심** 좌표입니다. `points`의 마지막 점은 공이 사라지기 직전 위치입니다.
   - 컵과 먼 곳에서 사라지면 예전처럼 2초 뒤 `LOST`입니다. 2.3까지의 컨트롤은 `reason`을 `STOP`/`LOST`로만 처리했다면 `HOLE_IN`을 "끝남"으로 처리하도록 추가하면 됩니다 (다른 필드는 그대로).
 - 요약값: `distance_mm`(총 이동 거리), `duration`(초), `avg_speed`·`max_speed`(mm/초), `straightness`(0~1, 1에 가까울수록 직선). 점이 2개 미만이라 통계를 못 구하면 `null`입니다.
+- `launch_speed`(mm/초), `launch_angle`(도) (2.6 추가): 이 퍼팅의 출발 속도·방향. 앞서 보낸 `TRACK LAUNCH`와 같은 값입니다. 점이 모자라 계산하지 못했으면 `null`.
 - `points`: 궤적 점 목록입니다. 점 하나는 `fields` 순서대로 **`[x, y, t, dist, speed]`** 입니다.
   - `x`, `y`: 위치(mm)
   - `t`: 첫 점을 0으로 센 경과 시간(초)
@@ -442,6 +481,64 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점과 궤적을 지
   - `speed`: 직전 점에서 그 점까지의 **순간 속도**(mm/초). 첫 점은 0입니다.
   - 첫 점은 출발 위치(`start`), 이후 점은 일정 거리 이상 움직일 때마다 기록되므로 간격이 일정하지 않습니다.
 - `protocol.result_points`를 `false`로 하면 `fields`/`points` 없이 요약값만 보냅니다.
+
+## 시뮬레이터 모드 (2.6)
+카메라·매트가 없는 PC에서 게임을 개발·시험하기 위한 모드입니다. 엔진을 **시뮬레이터로 켜면**(`run_sim.bat`,
+`python main.py --ui --sim`, exe 옆의 `run_sim.bat`) 카메라 대신 가상 공을 쓰고, 엔진 화면 버튼·마우스·아래 명령으로
+가상 퍼팅을 일으킵니다. 켜는 방법은 `셋팅설명.md`의 "시뮬레이터" 절을 보세요.
+
+- 게임이 받는 메시지(`HELLO`, `INIT AUTO`, `TRACK START`/`LAUNCH`/`CANCEL`, `STATUS`, `RESULT`, `CAMERA` ...)는 **진짜 모드와 형식이 완전히 같습니다.** 엔진 안에서 가상 카메라 영상을 진짜 카메라 영상처럼 처리(공 검출 → 추적 → 자동 흐름 → 홀인 판정)하기 때문입니다. 그래서 시뮬레이터로 만든 게임 코드를 현장에서 그대로 쓸 수 있습니다.
+- 다른 점은 `HELLO.sim`이 `true`라는 것과, 아래 `SIM_*` 명령을 쓸 수 있다는 것뿐입니다.
+- 가상 매트: 크기는 엔진 PC의 매트 크기(없으면 3000x1000mm), 홀컵 3개는 오른쪽 끝(약 y = 107 / 493 / 880mm), 시작 구역은 (340, 500)mm. 자동 흐름이 켜져 있고 캘리브레이션도 자동입니다.
+- 기본으로 **"결과 후 자동으로 공 다시 놓기"**가 켜져 있습니다: `RESULT` 2초 뒤 공이 시작 구역에 다시 놓이고, 약 1초 뒤 `INIT AUTO` → `STATUS(ARMED)`가 옵니다.
+
+### SIM_PUTT: 가상 퍼팅
+```json
+→ {"cmd":"SIM_PUTT","speed":1500,"angle":2.0}
+→ {"cmd":"SIM_PUTT","outcome":"HOLE_IN","hole":2}
+→ {"cmd":"SIM_PUTT","outcome":"STOP"}
+← {"cmd":"SIM_PUTT","result":"OK","speed":1886.1,"angle":-0.23,"outcome":"HOLE_IN","hole":2,"pending":false}
+```
+| 필드 | 뜻 |
+|---|---|
+| `speed`, `angle` | 출발 속도(mm/초)·방향(도)을 직접 지정해서 친다. `outcome`이 없으면 둘 다 필요 |
+| `outcome` | 이 결과가 나오도록 엔진이 속도·방향을 계산해서 친다: `HOLE_IN` / `STOP`(매트 안 무작위 위치에서 멈춤) / `LOST`(매트 밖으로) / `CANCEL`(30~60mm만 움직여 자리 고쳐 놓기 → `TRACK CANCEL`) |
+| `hole` | (선택) `HOLE_IN`일 때 들어갈 컵 번호 (`HELLO.holes`의 `id`). 없으면 무작위 |
+| `occlude` | (선택, `true`/`false`) 굴러가는 중 0.2~0.5초 동안 공이 안 보이게 함 → 그동안 `STATUS`의 `x`/`y`가 `null` (게임의 예외 처리 시험용) |
+| `camera_drop` | (선택, `true`/`false`) 굴러가는 중 카메라 끊김 흉내 → `CAMERA LOST` → 약 1초 뒤 `CAMERA OK` (엔진이 1초마다 다시 연결하므로). 끊긴 시간이 길면 결과가 `LOST`가 될 수도 있습니다 |
+
+- 응답: `speed`·`angle`은 실제로 친 값, `hole`은 `HOLE_IN`이면 들어갈 컵(무작위로 골랐으면 고른 컵), 아니면 `null`.
+- **공이 준비(`ARMED`)되지 않았으면** 엔진이 먼저 공을 시작 구역에 놓고, 준비되는 순간(약 1.3초 뒤) 칩니다. 이때 응답의 `pending`이 `true`입니다. 그래서 게임은 공 놓기를 신경 쓰지 않고 `SIM_PUTT`만 보내도 됩니다.
+- 거절(`result:"NG"`)의 `reason`: `not_sim`(진짜 모드), `busy`(공이 굴러가는 중), `bad_value`(speed/angle이 없거나 잘못됨), `bad_outcome`, `bad_hole`(없는 컵), `bad_option`(occlude/camera_drop이 true/false가 아님)
+- 이어서 오는 이벤트는 진짜 퍼팅과 같습니다: `TRACK START` → `STATUS(TRACKING)`... → `TRACK LAUNCH` → ... → `STATUS(FINISHED)` → `RESULT` (취소면 `TRACK CANCEL`).
+
+### SIM_PLACE / SIM_REMOVE: 공 놓기 / 치우기
+```json
+→ {"cmd":"SIM_PLACE"}
+← {"cmd":"SIM_PLACE","result":"OK","x":340.0,"y":500.0}
+→ {"cmd":"SIM_REMOVE"}
+← {"cmd":"SIM_REMOVE","result":"OK"}
+```
+- `SIM_PLACE`: 가상 공을 시작 구역(`SET_ADDR`로 정했으면 그 위치)에 놓습니다. 약 1.3초 뒤 `INIT AUTO` → `STATUS(ARMED)`.
+- `SIM_REMOVE`: 가상 공을 매트에서 치웁니다 (공을 집어 감). `ARMED`였다면 3초 뒤 `STATUS(READY)`.
+- 공이 굴러가는 중이면 `busy`로 거절합니다.
+
+### 실제 메시지 예 (한 번의 가상 퍼팅, 2026-11-09 이 PC에서 기록)
+`STATUS(TRACKING)` 반복과 `points` 내용은 줄였습니다.
+```json
+→ {"cmd":"SIM_PUTT","outcome":"HOLE_IN","hole":2,"id":3}
+← {"cmd":"SIM_PUTT","result":"OK","speed":1886.1,"angle":-0.23,"outcome":"HOLE_IN","hole":2,"pending":false,"id":3}
+← {"cmd":"TRACK","event":"START","ts":1794188400485}
+← {"cmd":"STATUS","state":"TRACKING", ...}
+← {"cmd":"TRACK","event":"LAUNCH","speed":1872.0,"angle":-0.66}
+← {"cmd":"STATUS","state":"TRACKING", ...}
+← {"cmd":"STATUS","state":"FINISHED","calibrated":true,"camera":"OK","x":null,"y":null,"t":null,"ts":1794188402838,"frame":520}
+← {"cmd":"RESULT","reason":"HOLE_IN","hole":2,"ts":1794188402856,"start":[337.8,500.0],"stop":[2867.9,492.5],
+   "distance_mm":2450.5,"duration":1.833,"avg_speed":1336.6,"max_speed":1974.9,"straightness":1.0,
+   "launch_speed":1872.0,"launch_angle":-0.66,"fields":["x","y","t","dist","speed"],"points":[...]}
+← {"cmd":"INIT","event":"AUTO","x":337.8,"y":500.0}          (결과 2초 뒤 공이 자동으로 다시 놓임)
+← {"cmd":"STATUS","state":"ARMED", ...}
+```
 
 ## 오류 응답
 - JSON이 아닌 줄: `{"cmd":"ERROR","reason":"bad_json"}` (보낸 컨트롤에게만)
@@ -482,3 +579,4 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점과 궤적을 지
 | `status_hz` | `30` | 추적 중 `STATUS` 최대 전송 횟수(초당) |
 | `addr_radius_mm` | `100` | 어드레스 영역 반경 (`SET_ADDR`의 `radius_mm`으로 덮어쓸 수 있음) |
 | `result_points` | `true` | `RESULT`에 궤적 점 전체를 포함할지 |
+| `launch_window_s` | `0.12` | (2.6) 출발 속도·방향(`TRACK LAUNCH`)을 계산할 출발 직후 시간(초) |

@@ -69,6 +69,12 @@ TRACKING 중 매 프레임 Tracker.update_detection()을 호출해 정지·이�
 
 카메라가 연결되어 있지 않으면 에러 없이 카메라 패널에
 "카메라를 연결해주세요" 안내 문구를 보여준다.
+
+28단계: 시뮬레이터 모드(python main.py --ui --sim, run_sim.bat)
+- 상단 맨 앞에 눈에 띄는 "시뮬레이터" 배지가 붙고 창 제목도 바뀐다 (진짜 모드와 헷갈리지 않게).
+- 오른쪽에 시뮬레이터 조작판(src/ui/sim_panel.py: 공 놓기 / 가상 퍼팅 / 공 치우기 / 상황 재현)이 생긴다.
+- 카메라 보기·전체 보기 모두에서 공을 마우스로 끌었다 놓으면 끈 반대 방향으로 친다 (당구 큐처럼).
+- 설정 메뉴의 "시뮬레이터 모드"로 진짜 <-> 시뮬레이터를 바꾼다. 바꾸면 프로그램을 다시 시작한다.
 공이 검출되지 않으면(조명, 공이 화면 밖으로 나감 등) 조용히 넘어가고
 좌표 배지만 "-"로 표시한다.
 """
@@ -79,9 +85,10 @@ import time
 import cv2
 import numpy as np
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QHBoxLayout,
     QLabel,
@@ -119,6 +126,7 @@ from src.ui.camera_label import CameraLabel
 from src.ui.mat_view import MatView
 from src.ui.records_dialog import RecordsDialog
 from src.ui.settings_dialog import SettingsDialog
+from src.ui.sim_panel import GRAB_RADIUS_MM, SimPanel, draw_aim
 from src.ui.styles import QSS
 from src.ui.tuning_dialog import TuningDialog
 
@@ -257,13 +265,17 @@ class MainWindow(QMainWindow):
     def __init__(self, engine: VisionEngine):
         super().__init__()
 
-        self.setWindowTitle("볼 트래커")
-        self.resize(1100, 650)
+        # 28단계: 시뮬레이터 모드면 Simulator, 진짜 모드면 None
+        self.simulator = engine.simulator
+        self.setWindowTitle("볼 트래커 - 시뮬레이터 (가상 퍼팅)" if self.simulator is not None else "볼 트래커")
+        self.resize(1250 if self.simulator is not None else 1100, 650)
 
         # 실제 일(카메라·검출·추적·통신·저장)은 전부 엔진이 한다. 이 창은 엔진이
         # 보내는 시그널을 받아 그리고, 버튼을 누르면 엔진 메서드를 호출할 뿐이다.
         self.engine = engine
         self._buttons: dict[str, QPushButton] = {}
+        # 28단계: 마우스로 가상 공을 끄는 중이면 {"ball": 공 mm, "mouse": 마우스 mm}, 아니면 None
+        self._sim_aim: dict | None = None
 
         self._build_menu()
 
@@ -278,6 +290,14 @@ class MainWindow(QMainWindow):
         top_layout = QHBoxLayout()
         top_layout.setSpacing(12)
         root_layout.addLayout(top_layout)
+
+        # 28단계: 시뮬레이터 배지 (시뮬레이터 모드에서만, 맨 앞에 눈에 띄는 색으로)
+        self.sim_badge: QLabel | None = None
+        if self.simulator is not None:
+            self.sim_badge = QLabel("시뮬레이터")
+            self.sim_badge.setObjectName("sim_badge")
+            self.sim_badge.setToolTip("진짜 카메라가 아니라 가상 공으로 동작하는 중입니다 (결과는 별도 DB에 저장)")
+            top_layout.addWidget(self.sim_badge)
 
         self.status_label = QLabel("상태: 대기 중")
         self.status_label.setObjectName("status")
@@ -339,6 +359,13 @@ class MainWindow(QMainWindow):
 
         body_layout.addLayout(self._build_left_panel(), 3)
         body_layout.addLayout(self._build_right_panel(), 1)
+        # 28단계: 시뮬레이터 조작판은 오른쪽에 한 줄 더 (시뮬레이터 모드에서만)
+        self.sim_panel: SimPanel | None = None
+        if self.simulator is not None:
+            self.sim_panel = SimPanel(self.simulator)
+            self.sim_panel.setMinimumWidth(170)
+            self.sim_panel.message.connect(self._show_temporary_status)
+            body_layout.addWidget(self.sim_panel, 1)
 
         self.camera_label.clicked.connect(self._on_camera_clicked)
         self.camera_label.dragged.connect(self._on_camera_dragged)
@@ -460,6 +487,13 @@ class MainWindow(QMainWindow):
         # 26단계: 저장된 시작 구역을 지운다 (다음 '시작 위치 등록' 때 새로 저장된다)
         clear_zone_action = settings_menu.addAction("시작 구역 지우기")
         clear_zone_action.triggered.connect(self._clear_start_zone)
+
+        # 28단계: 진짜 <-> 시뮬레이터 전환 (프로그램을 다시 시작해서 바꾼다)
+        settings_menu.addSeparator()
+        self.sim_mode_action = settings_menu.addAction("시뮬레이터 모드")
+        self.sim_mode_action.setCheckable(True)
+        self.sim_mode_action.setChecked(self.engine.simulator is not None)
+        self.sim_mode_action.toggled.connect(self._toggle_sim_mode)
 
         records_menu = self.menuBar().addMenu("기록")
         records_action = records_menu.addAction("기록 보기...")
@@ -601,6 +635,8 @@ class MainWindow(QMainWindow):
         if self._pick_mode:
             self._pick_color_at(x, y)
             return
+        if self._sim_try_grab(x, y):
+            return  # 28단계: 가상 공을 잡았다 (끌었다 놓으면 친다)
         if self.tracker.state != TrackerState.CALIBRATING:
             return
         if len(self.calibration.corners) == 4:
@@ -615,11 +651,19 @@ class MainWindow(QMainWindow):
 
     def _on_camera_dragged(self, x: int, y: int) -> None:
         """점을 잡은 채 움직이는 중: 화면에만 새 위치를 보여준다 (놓을 때 저장)."""
+        if self._sim_aim is not None:
+            mouse_mm = self._view_point_to_mm(x, y)
+            if mouse_mm is not None:
+                self._sim_aim["mouse"] = mouse_mm
+            return
         if self._drag_index is not None:
             self._drag_point = (x, y)
 
     def _on_camera_released(self, x: int, y: int) -> None:
         """잡은 점을 놓음: 엔진이 새 위치를 검사하고, 괜찮으면 행렬을 다시 계산해 저장한다."""
+        if self._sim_aim is not None:
+            self._sim_release(x, y)
+            return
         if self._drag_index is None:
             return
         index = self._drag_index
@@ -631,6 +675,9 @@ class MainWindow(QMainWindow):
 
     def _on_camera_right_clicked(self) -> None:
         """오른쪽 클릭: 마지막으로 찍은 점을 취소한다 (색 추출 모드에서는 색 추출 취소)."""
+        if self._sim_aim is not None:
+            self._sim_aim = None  # 28단계: 끌던 공 놓기 취소 (치지 않음)
+            return
         if self._pick_mode:
             self._cancel_color_pick()
             return
@@ -646,6 +693,103 @@ class MainWindow(QMainWindow):
     def _on_camera_left(self) -> None:
         self._hover_point = None
         self.magnifier.hide()
+
+    # ------------------------------------------------------------------
+    # 28단계: 시뮬레이터 - 마우스로 가상 공 치기, 모드 전환
+    # ------------------------------------------------------------------
+    def _view_point_to_mm(self, x: int, y: int):
+        """카메라 화면에서 누른 점 -> 매트 mm 좌표 (캘리브레이션이 없으면 None).
+
+        CameraLabel은 누른 위치를 '처리 프레임 크기' 기준 좌표로 알려 준다. 전체 보기에서는 화면에 보이는 그림이
+        매트를 펼친 그림이라, 그 좌표의 비율(0~1)이 곧 매트 위 비율이다.
+        """
+        if not self.calibration.is_calibrated():
+            return None
+        if self._last_view == VIEW_MAT and self._frame_size:
+            width, height = self._frame_size
+            return (x / width * self.calibration.mat_width_mm, y / height * self.calibration.mat_height_mm)
+        return self.calibration.pixel_to_real(x, y)
+
+    def _sim_try_grab(self, x: int, y: int) -> bool:
+        """시뮬레이터에서 가상 공 근처를 눌렀으면 '끌기'를 시작한다. 시작했으면 True."""
+        if self.simulator is None or self.tracker.state == TrackerState.CALIBRATING:
+            return False
+        ball_mm = self.simulator.ball_mm()
+        point_mm = self._view_point_to_mm(x, y)
+        if ball_mm is None or point_mm is None:
+            return False
+        if ((point_mm[0] - ball_mm[0]) ** 2 + (point_mm[1] - ball_mm[1]) ** 2) ** 0.5 > GRAB_RADIUS_MM:
+            return False
+        self._sim_aim = {"ball": ball_mm, "mouse": point_mm}
+        return True
+
+    def _sim_aim_values(self):
+        """끄는 중인 (속도, 각도). 끄는 중이 아니면 None."""
+        if self._sim_aim is None:
+            return None
+        from src.simulator import drag_to_putt
+
+        return drag_to_putt(self._sim_aim["ball"], self._sim_aim["mouse"], float(self.simulator.config["max_speed"]))
+
+    def _sim_release(self, x: int, y: int) -> None:
+        """끌던 공을 놓음: 끈 반대 방향으로, 끈 길이에 비례한 속도로 친다."""
+        mouse_mm = self._view_point_to_mm(x, y)
+        if mouse_mm is not None:
+            self._sim_aim["mouse"] = mouse_mm
+        values = self._sim_aim_values()
+        self._sim_aim = None
+        if values is None or values[0] <= 0:
+            return
+        speed, angle = values
+        try:
+            putt = self.simulator.request_putt(speed=speed, angle=angle)
+        except ValueError as error:
+            self._show_temporary_status("공이 굴러가는 중입니다" if str(error) == "busy" else f"칠 수 없음 ({error})")
+            return
+        text = f"마우스 퍼팅: {putt['speed']:.0f}mm/s, {putt['angle']:.1f}도"
+        if putt["pending"]:
+            text += " - 공이 준비되면 칩니다"
+        self._show_temporary_status(text)
+
+    def _draw_sim_aim(self, frame, to_draw) -> None:
+        """끄는 중이면 방향선·세기를 그린다. to_draw(mm 점) -> 그림 좌표."""
+        values = self._sim_aim_values()
+        if values is None:
+            return
+        ball_px = to_draw(self._sim_aim["ball"])
+        mouse_px = to_draw(self._sim_aim["mouse"])
+        if ball_px is None or mouse_px is None:
+            return
+        draw_aim(frame, ball_px, mouse_px, to_draw, self._sim_aim["ball"], values[0], values[1])
+
+    def _toggle_sim_mode(self, checked: bool) -> None:
+        """설정 메뉴 '시뮬레이터 모드': 프로그램을 다시 시작해서 진짜 <-> 시뮬레이터를 바꾼다.
+
+        실행 중에 카메라·설정 파일을 바꿔 끼우면 놓치는 상태가 생기기 쉬워서, 깨끗하게 다시 시작하는 방식으로 했다.
+        현장 설정 파일(settings.json)은 시뮬레이터가 건드리지 않으므로 진짜 모드로 돌아오면 그대로다.
+        """
+        want_sim = bool(checked)
+        if want_sim == (self.engine.simulator is not None):
+            return
+        target = "시뮬레이터 모드(가상 퍼팅)" if want_sim else "진짜 모드(카메라)"
+        answer = QMessageBox.question(
+            self,
+            "시뮬레이터 모드",
+            f"프로그램을 다시 시작해서 {target}로 바꿉니다. 계속할까요?",
+        )
+        if answer != QMessageBox.Yes:
+            self.sim_mode_action.blockSignals(True)
+            self.sim_mode_action.setChecked(not want_sim)
+            self.sim_mode_action.blockSignals(False)
+            return
+        from src.app import restart_command
+
+        program, arguments, workdir = restart_command(want_sim)
+        logger.info("모드 전환: %s로 다시 시작합니다", target)
+        # 통신 포트·카메라를 먼저 놓아야 새로 시작한 프로그램이 바로 쓸 수 있다
+        self.engine.shutdown()
+        QProcess.startDetached(program, arguments, workdir)
+        QApplication.quit()
 
     def _accept_proposal(self) -> None:
         """'이 모서리로 확정': 자동 검출 제안을 저장한다."""
@@ -1150,6 +1294,10 @@ class MainWindow(QMainWindow):
         if self.tracker.start_position is not None:
             self._draw_start_point(frame, self.tracker.start_position)
 
+        if self._sim_aim is not None:
+            # 28단계: 마우스로 가상 공을 끄는 중 (방향선·세기)
+            self._draw_sim_aim(frame, lambda mm: self.calibration.real_to_pixel(*mm))
+
         if self.tracker.state == TrackerState.CALIBRATING:
             if self.engine.calibration_proposal is not None:
                 self._draw_proposal(frame, self.engine.calibration_proposal)
@@ -1212,6 +1360,8 @@ class MainWindow(QMainWindow):
                 radius = self._mat_view.mm_length_to_view(MAT_VIEW_BALL_RADIUS_MM)
                 cv2.circle(view, center, radius, BALL_CIRCLE_COLOR_BGR, BALL_CIRCLE_THICKNESS, cv2.LINE_AA)
                 cv2.circle(view, center, BALL_CENTER_RADIUS, BALL_CENTER_COLOR_BGR, -1)
+        if self._sim_aim is not None:
+            self._draw_sim_aim(view, to_view)
         return view
 
     def _effective_view(self) -> str:

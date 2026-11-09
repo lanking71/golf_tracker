@@ -8,6 +8,10 @@
   카메라 설치, 공 색(HSV) 조정, 매트 캘리브레이션 확인 같은 현장 작업용이다.
   화면이 떠 있어도 TCP 서버는 그대로 동작해서 컨트롤 프로그램이 접속할 수 있다.
 
+28단계: 두 함수 모두 sim=True(실행 옵션 --sim)를 받으면 시뮬레이터 모드로 시작한다.
+카메라를 열지 않고 가상 공(src/simulator.py)을 쓴다. 현장 설정 파일(config/settings.json)은 건드리지 않고
+시뮬레이터 전용 설정 파일(config/settings.sim.json)을 쓴다.
+
 두 모드 모두 시작할 때 로그를 설정한다 (logs/engine.log + 콘솔, src/log_setup.py).
 엔진이 하는 일(시작·접속·명령·추적·카메라 끊김·오류)은 모두 이 로그에 남는다.
 
@@ -22,6 +26,7 @@ from PySide6.QtCore import QCoreApplication, QTimer
 
 from src.engine import VisionEngine
 from src.log_setup import setup_logging
+from src.paths import BASE_DIR
 
 logger = logging.getLogger("app")
 
@@ -31,13 +36,31 @@ logger = logging.getLogger("app")
 SIGNAL_CHECK_INTERVAL_MS = 200
 
 
-def run_headless() -> int:
+def _create_engine(sim: bool) -> VisionEngine:
+    """엔진을 만든다. sim=True면 시뮬레이터 설정 파일로 바꾸고 가상 카메라를 쓰는 엔진을 만든다."""
+    if not sim:
+        return VisionEngine()
+    from src.config import load_settings
+    from src.simulator import Simulator, prepare_sim_settings
+
+    sim_path = prepare_sim_settings()  # 이 뒤로는 설정을 config/settings.sim.json에서 읽고 쓴다
+    logger.info(
+        "시뮬레이터 모드로 시작 - 카메라를 열지 않고 가상 공을 씁니다 (설정 파일: %s, 현장 settings.json은 그대로)",
+        sim_path,
+    )
+    simulator = Simulator(load_settings())
+    engine = VisionEngine(simulator=simulator)
+    simulator.start()
+    return engine
+
+
+def run_headless(sim: bool = False) -> int:
     """화면 없이 엔진만 실행한다. 종료 코드를 돌려준다."""
     log_path = setup_logging()
     logger.info("볼 트래커 엔진 실행 (화면 없음) - 로그 파일: %s", log_path)
 
     app = QCoreApplication(sys.argv)
-    engine = VisionEngine()
+    engine = _create_engine(sim)
     app.aboutToQuit.connect(engine.shutdown)
 
     # 통신 포트를 못 열었으면 컨트롤이 접속할 수 없으므로 의미가 없다.
@@ -54,7 +77,7 @@ def run_headless() -> int:
     return app.exec()
 
 
-def run_ui() -> int:
+def run_ui(sim: bool = False) -> int:
     """엔진 + 설정·확인용 화면을 함께 실행한다. 종료 코드를 돌려준다."""
     # 화면 관련 모듈은 여기서 가져온다 (헤드리스 실행에서는 QtWidgets를 불러오지 않는다).
     from PySide6.QtWidgets import QApplication
@@ -65,7 +88,7 @@ def run_ui() -> int:
     logger.info("볼 트래커 엔진 실행 (설정·확인용 화면과 함께) - 로그 파일: %s", log_path)
 
     app = QApplication(sys.argv)
-    engine = VisionEngine()
+    engine = _create_engine(sim)
     window = MainWindow(engine)
     app.aboutToQuit.connect(engine.shutdown)
 
@@ -74,3 +97,19 @@ def run_ui() -> int:
     engine.start()
     window.show()
     return app.exec()
+
+
+def restart_command(sim: bool) -> tuple[str, list[str], str]:
+    """화면의 '시뮬레이터 모드' 전환용: 프로그램을 다시 시작할 (실행 파일, 인자 목록, 작업 폴더).
+
+    지금 받은 실행 옵션에서 --sim만 넣거나 빼고, 화면 모드(--ui)는 유지한다.
+    exe로 실행 중이면 exe를 다시 실행하고, 개발 중(python main.py)이면 같은 파이썬으로 main.py를 실행한다.
+    """
+    arguments = [arg for arg in sys.argv[1:] if arg != "--sim"]
+    if "--ui" not in arguments:
+        arguments.insert(0, "--ui")
+    if sim:
+        arguments.append("--sim")
+    if getattr(sys, "frozen", False):
+        return sys.executable, arguments, str(BASE_DIR)
+    return sys.executable, [str(BASE_DIR / "main.py"), *arguments], str(BASE_DIR)

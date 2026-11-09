@@ -92,7 +92,7 @@ class ConnectionTests(ServerTestCase):
         pump()
         messages = client.messages()
         self.assertEqual([m["cmd"] for m in messages], ["HELLO", "STATUS"])
-        self.assertEqual(messages[0]["version"], "2.5")
+        self.assertEqual(messages[0]["version"], "2.6")
 
     def test_hello_goes_only_to_new_client(self):
         first = self.connect()
@@ -189,7 +189,8 @@ class EndToEndTests(ServerTestCase):
         received.extend(client.messages())
 
         commands = [m["cmd"] for m in received]
-        self.assertEqual(commands.count("TRACK"), 1)
+        # 28단계(2.6): TRACK은 START 1번 + LAUNCH(출발 속도·방향) 1번
+        self.assertEqual([m.get("event") for m in received if m["cmd"] == "TRACK"], ["START", "LAUNCH"])
         self.assertEqual(commands.count("RESULT"), 1)
         self.assertLess(commands.index("TRACK"), commands.index("RESULT"))
         tracking = [m for m in received if m["cmd"] == "STATUS" and m["state"] == "TRACKING"]

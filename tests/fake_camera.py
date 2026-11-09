@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 import src.config
+from src.sim_camera import draw_scene
 
 # 합성 영상 속 매트의 네 모서리 (좌상, 우상, 우하, 좌하) - 픽셀 좌표
 MAT_CORNERS = [(100, 150), (1000, 100), (1020, 620), (90, 600)]
@@ -57,19 +58,17 @@ class FakeCamera:
     def read_frame(self):
         if not self._opened or not self.available:
             return None
-        width, height = FRAME_SIZE
-        frame = np.full((height, width, 3), (40, 40, 40), np.uint8)
-        if self.show_mat:
-            cv2.fillPoly(frame, [np.array(MAT_CORNERS, np.int32)], MAT_COLOR_BGR)
+        # 28단계: 그리기는 시뮬레이터의 가상 카메라와 같은 함수(src/sim_camera.py의 draw_scene)를 쓴다.
+        # smooth=False: 예전처럼 정수 픽셀로 그려서 기존 테스트가 기대하는 그림과 똑같게 한다.
+        circles = []
         if self.ball is not None:
-            cv2.circle(frame, self.ball, BALL_RADIUS, BALL_COLOR_BGR, -1)
-        for decoy in self.decoys:
-            cv2.circle(frame, decoy, BALL_RADIUS, BALL_COLOR_BGR, -1)
-        for cup in self.cups:
-            cv2.circle(frame, cup, CUP_RADIUS, BALL_COLOR_BGR, -1)
-        for big in self.big:
-            cv2.circle(frame, big, 60, BALL_COLOR_BGR, -1)
-        return frame
+            circles.append((self.ball, BALL_RADIUS, BALL_COLOR_BGR))
+        circles += [(decoy, BALL_RADIUS, BALL_COLOR_BGR) for decoy in self.decoys]
+        circles += [(cup, CUP_RADIUS, BALL_COLOR_BGR) for cup in self.cups]
+        circles += [(big, 60, BALL_COLOR_BGR) for big in self.big]
+        return draw_scene(
+            FRAME_SIZE, MAT_CORNERS if self.show_mat else None, MAT_COLOR_BGR, (40, 40, 40), circles, smooth=False
+        )
 
     def release(self) -> None:
         self._opened = False

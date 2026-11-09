@@ -134,9 +134,38 @@
         "enabled": true,
         "port": 9000,
         "addr_radius_mm": 100,
-        "status_hz": 30
+        "status_hz": 30,
+        "launch_window_s": 0.12
     },
     "storage": {
         "db_path": "data/results.db"
+    },
+    "sim": {
+        "decel_mm_s2": 600.0,
+        "cup_radius_mm": 54.0,
+        "hole_max_speed": 1300.0,
+        "holes": [
+            [
+                2868.0,
+                107.0
+            ],
+            [
+                2868.0,
+                493.0
+            ],
+            [
+                2868.0,
+                880.0
+            ]
+        ],
+        "start_zone": [
+            340.0,
+            500.0
+        ],
+        "max_speed": 4000.0,
+        "auto_replace": true,
+        "auto_replace_delay": 2.0,
+        "place_gap": 0.3,
+        "fps": 60
     }
 }

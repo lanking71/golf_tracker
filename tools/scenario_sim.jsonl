@@ -1,0 +1,19 @@
+# 28단계: 시뮬레이터 모드 시험 시나리오 (엔진을 run_sim.bat 또는 python main.py --sim 으로 먼저 실행)
+#   python tools/test_client.py --script tools/scenario_sim.jsonl --wait 4
+# 시뮬레이터에서만 되는 명령(SIM_*)으로 가상 퍼팅을 일으키고, 엔진이 보내는 메시지 순서를 본다.
+{"cmd":"PING","id":1}
+{"cmd":"SIM_PLACE","id":2}
+sleep 2
+# 2번 컵에 홀인
+{"cmd":"SIM_PUTT","outcome":"HOLE_IN","hole":2,"id":3}
+sleep 6
+# 결과 후 2초 뒤 자동으로 공이 다시 놓인다 (기본 설정). 매트 안에서 멈추게
+{"cmd":"SIM_PUTT","outcome":"STOP","id":4}
+sleep 8
+# 속도·방향을 직접 지정 (1500mm/s, 아래쪽으로 2도)
+{"cmd":"SIM_PUTT","speed":1500,"angle":2.0,"id":5}
+sleep 8
+# 자리 고쳐 놓기 (TRACK CANCEL, RESULT 없음)
+{"cmd":"SIM_PUTT","outcome":"CANCEL","id":6}
+sleep 3
+{"cmd":"SIM_REMOVE","id":7}

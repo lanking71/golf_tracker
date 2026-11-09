@@ -20,6 +20,9 @@ UI 없이도 테스트할 수 있다. 상세 규격은 docs/PROTOCOL.md 참고.
     PROFILE     공 검출 프로필(공 색 설정) 조회·변경. 선택: name
     PING       연결 확인 (PONG으로 응답)
     AUTO        자동 흐름 켜기/끄기 (enabled=true/false, 2.5)
+    SIM_PUTT    (시뮬레이터 모드에서만, 2.6) 가상 퍼팅. speed+angle 또는 outcome(HOLE_IN/STOP/LOST/CANCEL)
+    SIM_PLACE   (시뮬레이터 모드에서만, 2.6) 가상 공을 시작 구역에 놓기
+    SIM_REMOVE  (시뮬레이터 모드에서만, 2.6) 가상 공을 치우기 (진짜 모드에서는 셋 다 NG not_sim)
 
 엔진 -> 컨트롤 (먼저 보내는 것, 접속한 모든 앱에 전송):
     HELLO       접속 직후 1회 (그 앱에만): 프로토콜 버전과 현재 상태
@@ -27,6 +30,7 @@ UI 없이도 테스트할 수 있다. 상세 규격은 docs/PROTOCOL.md 참고.
     CAMERA      event=OK/LOST: 카메라 영상 수신이 시작·복구되거나 끊긴 순간 1회
     TRACK       event=START: 공이 움직여 추적이 시작된 순간 1회
                 event=CANCEL: 자리 고쳐 놓기로 퍼팅을 취소함 (RESULT 없음, 2.5)
+                event=LAUNCH: 출발 속도·방향 (출발 후 약 0.12초에 1회, 2.6). LAUNCH 뒤에 CANCEL이 올 수 있다
     INIT        event=AUTO: 자동 흐름이 시작점을 잡음 (2.5)
     ADDR        event=IN/OUT: 공이 어드레스 위치 안으로 들어오거나 나갈 때 1회
     RESULT      추적이 끝났을 때(정지/이탈/홀인) 결과 1회
@@ -39,7 +43,7 @@ import logging
 import math
 import time
 
-from src.stats import compute_point_series, compute_trajectory_stats
+from src.stats import DEFAULT_LAUNCH_WINDOW_S, compute_launch, compute_point_series, compute_trajectory_stats
 from src.tracker import HOLE_REASON, LOST_REASON, STOP_REASON, TrackerState
 
 logger = logging.getLogger("protocol")
@@ -53,7 +57,9 @@ logger = logging.getLogger("protocol")
 #      HELLO.holes(홀컵 목록 [{id, x_mm, y_mm}]) 추가. 기존 필드는 그대로라 2.3용 컨트롤도 동작한다.
 # 2.5: 자동 흐름 - AUTO 명령, HELLO.auto/start_zone, INIT event=AUTO(자동 시작점),
 #      TRACK event=CANCEL(자리 고쳐 놓기로 퍼팅 취소) 추가.
-PROTOCOL_VERSION = "2.5"
+# 2.6: HELLO에 매트 크기(mat_w_mm, mat_h_mm)와 시뮬레이터 여부(sim), TRACK event=LAUNCH(출발 속도·방향),
+#      RESULT.launch_speed / launch_angle, 시뮬레이터 명령 SIM_PUTT / SIM_PLACE / SIM_REMOVE 추가.
+PROTOCOL_VERSION = "2.6"
 
 # config/settings.json의 "protocol" 항목에 없을 때 쓸 기본값
 DEFAULT_ADDR_RADIUS_MM = 100
@@ -99,6 +105,12 @@ class ProtocolHandler:
         self._push_interval = 1.0 / status_hz if status_hz > 0 else 0.0
         # RESULT에 궤적 점 전체를 실을지 (False면 요약값만 보낸다)
         self.result_points: bool = loaded.get("result_points", DEFAULT_RESULT_POINTS)
+        # 2.6: 출발 속도·방향을 계산할 출발 직후 시간(초)
+        window = loaded.get("launch_window_s", DEFAULT_LAUNCH_WINDOW_S)
+        self.launch_window_s: float = float(window) if _is_number(window) and window > 0 else DEFAULT_LAUNCH_WINDOW_S
+        # 이번 추적의 출발 속도·방향 (LaunchInfo). 계산해서 TRACK LAUNCH를 보냈으면 채워진다
+        self._launch = None
+        self._launch_sent = False
 
         # 어드레스 위치(mm)와 공이 지금 그 안에 있는지
         self._addr_mm: tuple[float, float] | None = None
@@ -152,6 +164,9 @@ class ProtocolHandler:
                 "GET_RESULT": self._cmd_get_result,
                 "PING": self._cmd_ping,
                 "AUTO": self._cmd_auto,
+                "SIM_PUTT": self._cmd_sim_putt,
+                "SIM_PLACE": self._cmd_sim_place,
+                "SIM_REMOVE": self._cmd_sim_remove,
             }
             handler = handlers.get(cmd) if isinstance(cmd, str) else None
 
@@ -220,6 +235,11 @@ class ProtocolHandler:
             # 2.5: 자동 흐름 켜짐 여부와 저장된 시작 구역 (매트 mm, 없으면 null)
             "auto": self._engine.auto.enabled,
             "start_zone": self._zone_dict(),
+            # 2.6: 측정 영역(매트) 크기. 게임이 가상 그린을 매트 크기에 맞춰 그릴 때 쓴다
+            "mat_w_mm": self.calibration.mat_width_mm,
+            "mat_h_mm": self.calibration.mat_height_mm,
+            # 2.6: 시뮬레이터 모드인지 (true면 진짜 퍼팅이 아니라 가상 퍼팅. SIM_* 명령을 쓸 수 있다)
+            "sim": self._simulator is not None,
         })
         reply(self._build_status(time.time()))
 
@@ -228,6 +248,78 @@ class ProtocolHandler:
         if zone is None:
             return None
         return {"x_mm": round(zone[0], 1), "y_mm": round(zone[1], 1), "radius_mm": self._engine.auto.zone_radius_mm}
+
+    @property
+    def _simulator(self):
+        """시뮬레이터 모드면 Simulator, 진짜 모드면 None."""
+        return getattr(self._engine, "simulator", None)
+
+    # ------------------------------------------------------------------
+    # 2.6: 시뮬레이터 명령 (시뮬레이터 모드에서만. 진짜 모드면 NG not_sim)
+    # ------------------------------------------------------------------
+    def _cmd_sim_putt(self, message: dict) -> None:
+        """가상 퍼팅. speed(mm/s)+angle(도)로 치거나, outcome이 나오도록 엔진이 계산해서 친다.
+
+        공이 준비(ARMED)되지 않았으면 먼저 시작 구역에 놓고, 준비되는 순간 친다 (응답의 pending=true).
+        선택 필드: hole(HOLE_IN일 때 컵 번호), occlude(굴러가는 중 잠깐 가림), camera_drop(카메라 끊김 흉내).
+        결과로 오는 이벤트(INIT AUTO, TRACK START, TRACK LAUNCH, STATUS, RESULT)는 진짜 모드와 같다.
+        """
+        sim = self._simulator
+        if sim is None:
+            return self._ng("SIM_PUTT", "not_sim")
+        outcome = message.get("outcome")
+        speed, angle = message.get("speed"), message.get("angle")
+        hole = message.get("hole")
+        if outcome is None and (speed is None or angle is None):
+            return self._ng("SIM_PUTT", "bad_value")
+        if outcome is not None and not isinstance(outcome, str):
+            return self._ng("SIM_PUTT", "bad_outcome")
+        if hole is not None and not (isinstance(hole, int) and not isinstance(hole, bool)):
+            return self._ng("SIM_PUTT", "bad_hole")
+        options = {}
+        for key in ("occlude", "camera_drop"):
+            if key in message and message[key] is not None:
+                if not isinstance(message[key], bool):
+                    return self._ng("SIM_PUTT", "bad_option")
+                options[key] = message[key]
+        try:
+            putt = sim.request_putt(speed=speed, angle=angle, outcome=outcome, hole=hole, **options)
+        except ValueError as error:  # SimError (이유 코드: busy, bad_value, bad_outcome, bad_hole ...)
+            return self._ng("SIM_PUTT", str(error))
+        self._respond({
+            "cmd": "SIM_PUTT",
+            "result": "OK",
+            "speed": putt["speed"],
+            "angle": putt["angle"],
+            "outcome": putt["outcome"],
+            "hole": putt["hole"],
+            "pending": putt["pending"],
+        })
+        self._engine.changed.emit()
+
+    def _cmd_sim_place(self, message: dict) -> None:
+        """가상 공을 시작 구역에 놓는다 (자동 흐름이 약 1초 뒤 INIT AUTO -> ARMED)."""
+        sim = self._simulator
+        if sim is None:
+            return self._ng("SIM_PLACE", "not_sim")
+        try:
+            x, y = sim.place()
+        except ValueError as error:
+            return self._ng("SIM_PLACE", str(error))
+        self._respond({"cmd": "SIM_PLACE", "result": "OK", "x": round(x, 1), "y": round(y, 1)})
+        self._engine.changed.emit()
+
+    def _cmd_sim_remove(self, message: dict) -> None:
+        """가상 공을 매트에서 치운다 (공을 집어 감)."""
+        sim = self._simulator
+        if sim is None:
+            return self._ng("SIM_REMOVE", "not_sim")
+        try:
+            sim.remove()
+        except ValueError as error:
+            return self._ng("SIM_REMOVE", str(error))
+        self._respond({"cmd": "SIM_REMOVE", "result": "OK"})
+        self._engine.changed.emit()
 
     def _cmd_auto(self, message: dict) -> None:
         """자동 흐름 켜기/끄기 (2.5). enabled가 없으면 지금 값만 알려 준다. 현장 파일에 저장된다."""
@@ -248,9 +340,14 @@ class ProtocolHandler:
         })
 
     def on_tracking_cancelled(self, reason: str) -> None:
-        """자리 고쳐 놓기 등으로 퍼팅을 취소했을 때 (2.5): TRACK event=CANCEL. RESULT는 보내지 않는다."""
+        """자리 고쳐 놓기 등으로 퍼팅을 취소했을 때 (2.5): TRACK event=CANCEL. RESULT는 보내지 않는다.
+
+        (2.6) 출발 속도·방향(TRACK LAUNCH)은 이미 나갔을 수 있다. 게임은 점수를 RESULT에서 매겨야 한다.
+        """
         self._track_t0 = None
         self._prev_sample = None
+        self._launch = None
+        self._launch_sent = False
         self._send({"cmd": "TRACK", "event": "CANCEL", "reason": reason})
 
     def _cmd_align(self, message: dict) -> None:
@@ -419,6 +516,8 @@ class ProtocolHandler:
         if state == TrackerState.TRACKING:
             if self._track_t0 is None:
                 self._track_t0 = now
+            # 2.6: 출발 직후 일정 시간(launch_window_s)이 지나면 출발 속도·방향을 1회 보낸다
+            self._maybe_send_launch(final=False)
         else:
             self._track_t0 = None
             self._prev_sample = None
@@ -450,7 +549,30 @@ class ProtocolHandler:
             started_at = time.time()
         self._track_t0 = started_at
         self._prev_sample = None
+        self._launch = None
+        self._launch_sent = False
         self._send({"cmd": "TRACK", "event": "START", "ts": int(started_at * 1000)})
+
+    def _maybe_send_launch(self, final: bool) -> None:
+        """출발 속도·방향을 계산할 수 있으면 TRACK event=LAUNCH를 1회 보낸다 (2.6).
+
+        추적 중(final=False): 출발 후 launch_window_s초(기본 0.12초)만큼 점이 모이면 바로 계산해서 보낸다.
+            게임이 실제 매트보다 긴 가상 그린을 쓸 때, 공이 매트 끝에 닿기 전에 물리 계산을 시작할 수 있게 하려는 것이다.
+        추적이 끝남(final=True): 아직 못 보냈으면(아주 짧게 굴러감) 있는 점으로 계산해서 RESULT 전에 보낸다.
+        """
+        if self._launch_sent or not self.calibration.is_calibrated():
+            return
+        if len(self.tracker.trajectory) < 2:
+            return
+        launch = compute_launch(self._engine.trajectory_to_real(), self.launch_window_s, final=final)
+        if launch is None:
+            return
+        self._launch = launch
+        self._launch_sent = True
+        logger.info(
+            "출발 속도·방향: %.0fmm/s, %.1f도 (점 %d개, %.3f초)", launch.speed, launch.angle, launch.points, launch.window
+        )
+        self._send({"cmd": "TRACK", "event": "LAUNCH", "speed": round(launch.speed, 1), "angle": round(launch.angle, 2)})
 
     def on_finished(self, reason: str) -> None:
         """추적이 정지/이탈/홀인으로 끝났을 때 호출. 결과(RESULT)를 만들어 1회 보내고 보관해 둔다.
@@ -467,6 +589,9 @@ class ProtocolHandler:
         stop = self._to_mm(stop_pixel)
 
         stats = compute_trajectory_stats(trajectory, start, stop)
+        # 2.6: 출발 속도·방향 (아직 못 보냈으면 지금 있는 점으로 계산해서 TRACK LAUNCH를 먼저 보낸다)
+        self._maybe_send_launch(final=True)
+        launch = self._launch
         result = {
             "cmd": "RESULT",
             "reason": FINISH_REASON_CODES.get(reason, "STOP"),
@@ -480,6 +605,9 @@ class ProtocolHandler:
             "avg_speed": round(stats.average_speed, 1) if stats else None,
             "max_speed": round(stats.max_speed, 1) if stats else None,
             "straightness": round(stats.straightness, 3) if stats else None,
+            # 2.6: 출발 속도(mm/s)·방향(도). 점이 모자라 계산하지 못했으면 null
+            "launch_speed": round(launch.speed, 1) if launch else None,
+            "launch_angle": round(launch.angle, 2) if launch else None,
         }
         if self.result_points:
             # 점마다 [x_mm, y_mm, 경과시간_초, 누적거리_mm, 속도_mm/초]

@@ -30,6 +30,23 @@ QLabel#status {
     qproperty-alignment: AlignCenter;
 }
 
+/* 28단계: 시뮬레이터 배지 - 진짜 모드와 헷갈리지 않게 골드가 아닌 눈에 띄는 주황빛 빨강 */
+QLabel#sim_badge {
+    background-color: #E85D04;
+    color: white;
+    border: 2px solid #FFBA08;
+    border-radius: 10px;
+    padding: 8px 16px;
+    font-size: 15px;
+    font-weight: bold;
+    qproperty-alignment: AlignCenter;
+}
+
+/* 28단계: 시뮬레이터 조작판 버튼 (기본 버튼보다 여백을 조금 줄여 한 줄에 많이 들어가게) */
+QPushButton#sim {
+    padding: 10px 14px;
+}
+
 /* 경고 띠 (예: 해상도/왜곡 보정이 바뀌어 캘리브레이션을 다시 해야 할 때) */
 QLabel#warning {
     background-color: #2D6A4F;

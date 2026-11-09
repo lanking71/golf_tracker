@@ -298,7 +298,7 @@ class AutoEngineTests(AutoEngineTestCase):
         replies.clear()
         handler.on_client_connected("A")
         hello = replies[0]
-        self.assertEqual(hello["version"], "2.5")
+        self.assertEqual(hello["version"], "2.6")
         self.assertTrue(hello["auto"])
         self.assertIsNotNone(hello["start_zone"]["x_mm"])
 

@@ -7,6 +7,8 @@
 실행 방법:
     python main.py        화면 없이 엔진만 실행 (메인 컨트롤 프로그램이 띄우는 평소 방식)
     python main.py --ui   설정·확인용 화면과 함께 실행 (카메라 설치, 공 색 조정, 캘리브레이션)
+    python main.py --ui --sim   시뮬레이터 모드 (카메라 없이 가상 퍼팅, 화면과 함께) = run_sim.bat
+    python main.py --sim        시뮬레이터 모드 (화면 없이)
 """
 
 import argparse
@@ -34,8 +36,14 @@ def main() -> int:
         action="store_true",
         help="설정·확인용 화면을 함께 띄웁니다 (기본: 화면 없이 엔진만 실행)",
     )
+    # 28단계: 카메라 없이 가상 퍼팅으로 실행 (게임 개발 PC용). 현장 설정 파일은 건드리지 않는다.
+    parser.add_argument(
+        "--sim",
+        action="store_true",
+        help="시뮬레이터 모드: 카메라 대신 가상 공으로 실행합니다 (게임 개발·시험용)",
+    )
     args = parser.parse_args()
-    return run_ui() if args.ui else run_headless()
+    return run_ui(sim=args.sim) if args.ui else run_headless(sim=args.sim)
 
 
 if __name__ == "__main__":

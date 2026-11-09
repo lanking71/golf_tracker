@@ -167,10 +167,19 @@ class VisionEngine(QObject):
     # 26단계: 자동 흐름이 상태를 바꿨을 때 (자동 준비·자리 고쳐 놓기·공 집어 감 등. 화면이 버튼·배지를 다시 맞춘다)
     auto_changed = Signal()
 
-    def __init__(self, camera=None, parent=None):
-        """camera를 넘기지 않으면 실제 USB 카메라를 쓴다 (테스트에서는 가짜 카메라를 넘긴다)."""
+    def __init__(self, camera=None, parent=None, simulator=None):
+        """camera를 넘기지 않으면 실제 USB 카메라를 쓴다 (테스트에서는 가짜 카메라를 넘긴다).
+
+        28단계: simulator(src/simulator.py의 Simulator)를 넘기면 시뮬레이터 모드다. 카메라 대신 가상 카메라
+        (simulator.camera)를 쓰고, 매 프레임 처리 전에 simulator.step(now)으로 가상 공의 시각을 맞춘다.
+        그 밖의 처리(검출·추적·자동 흐름·홀인·프로토콜)는 진짜 모드와 완전히 같다.
+        """
         super().__init__(parent)
 
+        # 28단계: 시뮬레이터 모드면 Simulator, 진짜 모드면 None (프로토콜 HELLO.sim, SIM_* 명령이 본다)
+        self.simulator = simulator
+        if simulator is not None:
+            camera = simulator.camera
         self.camera = camera if camera is not None else Camera()
         # 카메라 원본 -> 처리 프레임 (회전·축소·왜곡 보정). 설정은 config/settings.json의 camera
         self.preprocessor = FramePreprocessor(load_settings().get("camera", {}))
@@ -285,6 +294,8 @@ class VisionEngine(QObject):
         self._validate_static_objects()
         # 저장된 모서리 모양과 매트 크기의 비율이 크게 다르면(크기 오타) 경고를 남긴다.
         self._update_calibration_notice()
+        if simulator is not None:
+            simulator.attach(self)
 
     # ------------------------------------------------------------------
     # 시작 / 종료
@@ -346,6 +357,9 @@ class VisionEngine(QObject):
         self._clock_hint = now
         processed = False
         try:
+            if self.simulator is not None:
+                # 28단계: 가상 공을 이 시각으로 맞춘다 (가상 카메라가 이 시각의 공 위치를 그린다)
+                self.simulator.step(now)
             processed = self._process_frame(now)
         except Exception:
             self.error_count += 1
@@ -755,7 +769,7 @@ class VisionEngine(QObject):
             return
         self._camera_reported = ok
         if ok:
-            logger.info("카메라 영상 수신 시작")
+            logger.info("카메라 영상 수신 시작%s", " (시뮬레이터: 가상 카메라)" if self.simulator is not None else "")
         else:
             logger.warning(
                 "카메라 영상을 받을 수 없음 - %.0f초 간격으로 다시 연결을 시도합니다",

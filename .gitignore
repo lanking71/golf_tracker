@@ -16,3 +16,6 @@ logs/
 
 # 25단계: 이 PC(현장)의 설정 파일은 git에 올리지 않는다 (기본값은 config/settings.default.json)
 config/settings.json
+
+# 28단계: 시뮬레이터 전용 설정 파일 (run_sim.bat / --sim 실행 때 자동으로 만들어진다)
+config/settings.sim.json
