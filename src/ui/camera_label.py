@@ -24,8 +24,11 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QLabel
 
 
-def label_to_frame(point, label_size, pixmap_size, frame_size) -> tuple[int, int] | None:
+def label_to_frame(point, label_size, pixmap_size, frame_size, clamp: bool = True) -> tuple[int, int] | None:
     """라벨 위 좌표 -> 처리 프레임 좌표. 레터박스 여백(영상 밖)이면 None.
+
+    clamp=False (28단계 보완, 시뮬레이터 끌어 치기 전용): 영상 밖·창 밖이어도 None으로 버리지 않고
+    같은 비율로 바깥까지 이어서 계산한다. 그래서 프레임 범위를 벗어난 값(음수, 프레임 크기보다 큰 값)이 나올 수 있다.
 
     point: (x, y) 라벨 안의 마우스 위치
     label_size: (폭, 높이) 라벨 전체 크기
@@ -41,6 +44,12 @@ def label_to_frame(point, label_size, pixmap_size, frame_size) -> tuple[int, int
     offset_y = (label_size[1] - pixmap_height) / 2
     x_in_pixmap = point[0] - offset_x
     y_in_pixmap = point[1] - offset_y
+    if not clamp:
+        # 자르지 않음: 영상 1픽셀 = 프레임 몇 픽셀인지 그대로 곱한다 (영상 밖이면 음수나 큰 값)
+        return (
+            int(round(x_in_pixmap * frame_width / pixmap_width)),
+            int(round(y_in_pixmap * frame_height / pixmap_height)),
+        )
     if not (0 <= x_in_pixmap < pixmap_width and 0 <= y_in_pixmap < pixmap_height):
         return None  # 여백을 클릭함
     # 화면에 보이는 영상 1픽셀 = 프레임 몇 픽셀인지 곱해서 프레임 좌표로 바꾼다.
@@ -76,6 +85,10 @@ class CameraLabel(QLabel):
         super().__init__(*args, **kwargs)
         self._frame_size: tuple[int, int] | None = None
         self._last_frame_point: tuple[int, int] | None = None
+        # 28단계 보완: True인 동안(시뮬레이터에서 공을 끄는 중)은 마우스가 영상 여백·창 밖으로 나가도
+        # 좌표를 자르지 않고 dragged/released를 계속 보낸다. 메인 창이 공을 잡을 때 켜고 놓을 때 끈다.
+        # 캘리브레이션 모서리 끌기 등 다른 기능은 이 값이 False라서 예전처럼 영상 안만 받는다.
+        self.free_drag = False
         # 버튼을 누르지 않아도 마우스 이동 이벤트를 받는다 (돋보기를 따라 움직이게)
         self.setMouseTracking(True)
 
@@ -116,6 +129,14 @@ class CameraLabel(QLabel):
 
     def mouseMoveEvent(self, event) -> None:
         super().mouseMoveEvent(event)
+        if self.free_drag and event.buttons() & Qt.LeftButton:
+            # 버튼을 누른 채 움직이면 Qt는 마우스가 이 위젯(창) 밖에 있어도 이 위젯에 이벤트를 보내 준다.
+            # 그 위치를 자르지 않고 프레임 좌표로 바꿔서 그대로 알린다 (돋보기·hovered는 보내지 않음).
+            frame_point = self._to_frame_point(event.position().toPoint(), clamp=False)
+            if frame_point is not None:
+                self._last_frame_point = frame_point
+                self.dragged.emit(*frame_point)
+            return
         frame_point = self._to_frame_point(event.position().toPoint())
         if frame_point is None:
             self.left.emit()
@@ -129,6 +150,12 @@ class CameraLabel(QLabel):
         super().mouseReleaseEvent(event)
         if event.button() != Qt.LeftButton:
             return
+        if self.free_drag:
+            # 끌어 치기: 영상 밖·창 밖에서 놓아도 그 위치 그대로
+            frame_point = self._to_frame_point(event.position().toPoint(), clamp=False) or self._last_frame_point
+            if frame_point is not None:
+                self.released.emit(*frame_point)
+            return
         # 영상 밖에서 놓았으면 마지막으로 영상 안에 있던 위치로 본다
         frame_point = self._to_frame_point(event.position().toPoint()) or self._last_frame_point
         if frame_point is not None:
@@ -138,8 +165,8 @@ class CameraLabel(QLabel):
         super().leaveEvent(event)
         self.left.emit()
 
-    def _to_frame_point(self, label_point) -> tuple[int, int] | None:
-        """라벨 위 좌표를 처리 프레임 좌표로 바꾼다. 영상이 없거나 여백이면 None."""
+    def _to_frame_point(self, label_point, clamp: bool = True) -> tuple[int, int] | None:
+        """라벨 위 좌표를 처리 프레임 좌표로 바꾼다. 영상이 없거나 여백이면 None (clamp=False면 여백도 계산)."""
         pixmap = self.pixmap()
         if self._frame_size is None or pixmap is None or pixmap.isNull():
             return None
@@ -148,4 +175,5 @@ class CameraLabel(QLabel):
             (self.width(), self.height()),
             (pixmap.width(), pixmap.height()),
             self._frame_size,
+            clamp,
         )

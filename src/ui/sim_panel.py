@@ -13,17 +13,22 @@
     굴러가는 중 잠깐 가리기: 0.2~0.5초 동안 공이 안 보인다 -> STATUS의 x/y가 null (게임 예외 처리 시험용)
     굴러가는 중 카메라 끊김: CAMERA LOST -> OK가 나온다 (게임 예외 처리 시험용)
 
-마우스로 치기는 메인 창이 처리한다 (카메라 화면의 공을 끌었다 놓기). 끄는 동안의 방향선은
-draw_aim()으로 그린다.
+28단계 보완 - 마우스 끌어 치기 설정 (값은 시뮬레이터 설정 파일 settings.sim.json의 sim에 저장):
+    끌기 세기 배율 슬라이더 (x2 ~ x10, 기본 x6): 속도(mm/s) = 끈 길이(mm) x 배율
+    끄는 방식: 당기기(끈 반대 방향, 당구 큐) / 밀기(끈 방향 그대로)
+
+마우스로 치기는 메인 창이 처리한다 (카메라 화면의 공을 끌었다 놓기, 영상 밖·창 밖까지 끌 수 있음).
+끄는 동안의 방향선·세기 막대는 draw_aim()으로 그린다.
 """
 
 import math
 
 import cv2
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
 from src.sim_physics import OUTCOME_CANCEL, OUTCOME_HOLE_IN, OUTCOME_LOST, OUTCOME_STOP
+from src.simulator import DRAG_PULL, DRAG_PUSH, DRAG_SPEED_MAX, DRAG_SPEED_MIN, DRAG_SPEED_PER_MM
 
 # 화면에 보여줄 결과 이름
 OUTCOME_TEXTS = {
@@ -40,6 +45,14 @@ AIM_TEXT_COLOR_BGR = (255, 255, 255)
 AIM_LINE_MM_PER_SPEED = 0.4
 # 공을 '잡았다'고 볼 거리 (mm). 공 중심에서 이 안을 누르면 끌어서 칠 수 있다
 GRAB_RADIUS_MM = 80.0
+# 세기 막대 (끄는 동안 속도 글자 옆): 크기(px)와 색 (BGR)
+POWER_BAR_WIDTH = 90
+POWER_BAR_HEIGHT = 10
+POWER_BAR_BACK_BGR = (60, 60, 60)
+POWER_BAR_FILL_BGR = (0, 140, 255)  # 주황
+POWER_BAR_FULL_BGR = (0, 0, 255)  # 최대 속도에 닿으면 빨강
+# 슬라이더는 정수만 다루므로 배율 x 10을 값으로 쓴다 (x6.0 = 60)
+SLIDER_SCALE = 10
 
 
 class SimPanel(QWidget):
@@ -99,11 +112,35 @@ class SimPanel(QWidget):
         self.drop_check.toggled.connect(lambda on: setattr(self.simulator, "camera_drop", bool(on)))
         layout.addWidget(self.drop_check)
 
-        hint = QLabel("마우스: 공을 끌었다 놓으면\n반대쪽으로 굴러갑니다")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #B7E4C7; font-size: 12px;")
-        hint.setAlignment(Qt.AlignLeft)
-        layout.addWidget(hint)
+        # 28단계 보완: 마우스 끌어 치기 설정
+        self.drag_speed_label = QLabel("")
+        self.drag_speed_label.setStyleSheet("color: white;")
+        layout.addWidget(self.drag_speed_label)
+        self.drag_speed_slider = QSlider(Qt.Horizontal)
+        self.drag_speed_slider.setRange(int(DRAG_SPEED_MIN * SLIDER_SCALE), int(DRAG_SPEED_MAX * SLIDER_SCALE))
+        self.drag_speed_slider.setSingleStep(5)  # 키보드 화살표 한 번 = x0.5
+        self.drag_speed_slider.setPageStep(10)
+        current = float(simulator.config.get("drag_speed_per_mm", DRAG_SPEED_PER_MM))
+        self.drag_speed_slider.setValue(int(round(current * SLIDER_SCALE)))
+        self._update_drag_speed_label()
+        # 움직이는 동안은 글자만 바꾸고, 놓았을 때 저장한다 (값마다 파일을 쓰지 않게)
+        self.drag_speed_slider.valueChanged.connect(self._on_drag_speed_changed)
+        self.drag_speed_slider.sliderReleased.connect(self._save_drag_options)
+        layout.addWidget(self.drag_speed_slider)
+
+        self.drag_mode_combo = QComboBox()
+        self.drag_mode_combo.addItem("끄는 방식: 당기기", DRAG_PULL)  # 끈 반대 방향 (당구 큐)
+        self.drag_mode_combo.addItem("끄는 방식: 밀기", DRAG_PUSH)  # 끈 방향 그대로
+        self.drag_mode_combo.setCurrentIndex(1 if simulator.config.get("drag_mode") == DRAG_PUSH else 0)
+        self.drag_mode_combo.currentIndexChanged.connect(self._on_drag_mode_changed)
+        layout.addWidget(self.drag_mode_combo)
+
+        self.drag_hint = QLabel("")
+        self.drag_hint.setWordWrap(True)
+        self.drag_hint.setStyleSheet("color: #B7E4C7; font-size: 12px;")
+        self.drag_hint.setAlignment(Qt.AlignLeft)
+        self._update_drag_hint()
+        layout.addWidget(self.drag_hint)
         layout.addStretch(1)
 
     # ------------------------------------------------------------------
@@ -138,6 +175,37 @@ class SimPanel(QWidget):
     def _set_auto_replace(self, enabled: bool) -> None:
         self.simulator.auto_replace = bool(enabled)
 
+    # 28단계 보완: 끌기 세기 배율 · 끄는 방식 ------------------------------------
+    def _on_drag_speed_changed(self, value: int) -> None:
+        """슬라이더를 움직이는 중: 바로 적용하고 글자를 바꾼다 (파일 저장은 놓을 때)."""
+        self.simulator.config["drag_speed_per_mm"] = value / SLIDER_SCALE
+        self._update_drag_speed_label()
+        if not self.drag_speed_slider.isSliderDown():
+            # 키보드·클릭으로 바꾼 경우(끌지 않음)는 sliderReleased가 오지 않으므로 바로 저장한다
+            self._save_drag_options()
+
+    def _on_drag_mode_changed(self, _index: int) -> None:
+        self.simulator.config["drag_mode"] = self.drag_mode_combo.currentData()
+        self._update_drag_hint()
+        self._save_drag_options()
+
+    def _save_drag_options(self) -> None:
+        """시뮬레이터 설정 파일(settings.sim.json)에 저장한다 (현장 파일은 건드리지 않음)."""
+        self.simulator.set_drag_options(
+            self.drag_speed_slider.value() / SLIDER_SCALE, self.drag_mode_combo.currentData()
+        )
+
+    def _update_drag_speed_label(self) -> None:
+        per_mm = self.drag_speed_slider.value() / SLIDER_SCALE
+        self.drag_speed_label.setText(f"끌기 세기 배율: x{per_mm:.1f}\n(300mm 끌면 {300 * per_mm:.0f}mm/s)")
+
+    def _update_drag_hint(self) -> None:
+        if self.drag_mode_combo.currentData() == DRAG_PUSH:
+            text = "마우스: 공을 끌었다 놓으면\n끈 방향으로 굴러갑니다"
+        else:
+            text = "마우스: 공을 끌었다 놓으면\n반대쪽으로 굴러갑니다"
+        self.drag_hint.setText(text + "\n(창 밖까지 끌어도 됩니다)")
+
 
 def _error_text(reason: str) -> str:
     return {
@@ -147,8 +215,11 @@ def _error_text(reason: str) -> str:
     }.get(reason, f"가상 퍼팅을 할 수 없습니다 ({reason})")
 
 
-def draw_aim(frame, ball_px, mouse_px, to_px, ball_mm, speed: float, angle: float) -> None:
-    """마우스로 공을 끄는 동안의 표시: 끈 선(회색), 칠 방향선(주황, 세기만큼 길게), 세기 글자.
+def draw_aim(frame, ball_px, mouse_px, to_px, ball_mm, speed: float, angle: float, max_speed: float = 4000.0) -> None:
+    """마우스로 공을 끄는 동안의 표시: 끈 선(회색), 칠 방향선(주황, 세기만큼 길게), 세기 글자 + 세기 막대.
+
+    칠 방향선은 실제로 공이 갈 방향(angle)을 가리킨다 (당기기·밀기 어느 방식이든).
+    세기 막대: 최대 속도(max_speed) 대비 지금 속도의 비율(%). 최대에 닿으면 빨강.
 
     ball_px / mouse_px: 그림 위 공·마우스 위치. to_px(mm 점): 매트 mm -> 그림 위 좌표 (방향선 끝 계산용).
     """
@@ -161,5 +232,14 @@ def draw_aim(frame, ball_px, mouse_px, to_px, ball_mm, speed: float, angle: floa
     if tip is not None:
         cv2.arrowedLine(frame, (bx, by), (int(round(tip[0])), int(round(tip[1]))), AIM_LINE_COLOR_BGR, 3,
                         cv2.LINE_AA, tipLength=0.08)
-    cv2.putText(frame, f"{speed:.0f} mm/s", (bx + 14, by - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                AIM_TEXT_COLOR_BGR, 2, cv2.LINE_AA)
+    ratio = min(1.0, speed / max_speed) if max_speed > 0 else 0.0
+    text = f"{speed:.0f} mm/s ({ratio * 100:.0f}%)"
+    cv2.putText(frame, text, (bx + 14, by - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.6, AIM_TEXT_COLOR_BGR, 2, cv2.LINE_AA)
+    # 세기 막대: 글자 바로 아래. 테두리 + 채운 부분
+    x0, y0 = bx + 14, by - 8
+    cv2.rectangle(frame, (x0, y0), (x0 + POWER_BAR_WIDTH, y0 + POWER_BAR_HEIGHT), POWER_BAR_BACK_BGR, -1)
+    filled = int(round(POWER_BAR_WIDTH * ratio))
+    if filled > 0:
+        color = POWER_BAR_FULL_BGR if ratio >= 1.0 else POWER_BAR_FILL_BGR
+        cv2.rectangle(frame, (x0, y0), (x0 + filled, y0 + POWER_BAR_HEIGHT), color, -1)
+    cv2.rectangle(frame, (x0, y0), (x0 + POWER_BAR_WIDTH, y0 + POWER_BAR_HEIGHT), AIM_TEXT_COLOR_BGR, 1)

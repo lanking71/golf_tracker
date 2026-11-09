@@ -175,14 +175,30 @@ class PlanPuttTest(unittest.TestCase):
             plan_putt(OUTCOME_HOLE_IN, self.start, MAT_W, MAT_H, self.settings, hole=9)
 
     def test_drag_to_putt(self):
-        """끈 방향의 반대쪽으로, 끈 길이에 비례한 속도 (최대 속도 제한)."""
+        """당기기(기본): 끈 방향의 반대쪽으로, 끈 길이 x 배율(기본 x6) 속도 (최대 속도 제한)."""
         speed, angle = drag_to_putt((1000, 500), (800, 500), 4000)  # 왼쪽으로 200mm 끔 -> 오른쪽(0도)
         self.assertAlmostEqual(angle, 0.0)
-        self.assertAlmostEqual(speed, 600.0)
-        speed, angle = drag_to_putt((1000, 500), (1000, 0), 4000)  # 위로 끔 -> 아래(90도), 최대 속도 제한
+        self.assertAlmostEqual(speed, 1200.0)
+        speed, angle = drag_to_putt((1000, 500), (1000, 300), 4000)  # 위로 끔 -> 아래(90도)
         self.assertAlmostEqual(angle, 90.0)
-        self.assertEqual(speed, 1500.0)
-        self.assertEqual(drag_to_putt((1000, 500), (1000, -5000), 4000)[0], 4000)
+        self.assertEqual(speed, 1200.0)
+        self.assertEqual(drag_to_putt((1000, 500), (1000, -5000), 4000)[0], 4000)  # 최대 속도 제한
+
+    def test_drag_speed_multiplier(self):
+        """28단계 보완: 배율 x6에서 300mm 끌기 -> 1800mm/s, x3이면 900mm/s, 최대 속도 제한 유지."""
+        self.assertEqual(drag_to_putt((340, 500), (40, 500), 4000, 6.0)[0], 1800.0)
+        self.assertEqual(drag_to_putt((340, 500), (40, 500), 4000, 3.0)[0], 900.0)
+        self.assertEqual(drag_to_putt((340, 500), (-1000, 500), 4000, 10.0)[0], 4000.0)
+
+    def test_drag_push_mode(self):
+        """28단계 보완: 밀기 방식은 끈 방향 그대로 친다 (컵 쪽으로 끌면 컵 쪽으로)."""
+        speed, angle = drag_to_putt((340, 500), (640, 500), 4000, 6.0, "push")  # 오른쪽으로 300mm 끔
+        self.assertAlmostEqual(angle, 0.0)
+        self.assertEqual(speed, 1800.0)
+        speed, angle = drag_to_putt((340, 500), (440, 600), 4000, 6.0, "push")  # 오른쪽 아래로 끔
+        self.assertAlmostEqual(angle, 45.0)
+        pull_angle = drag_to_putt((340, 500), (440, 600), 4000, 6.0, "pull")[1]
+        self.assertAlmostEqual(pull_angle, -135.0)  # 당기기는 반대쪽
 
 
 # ======================================================================
@@ -473,7 +489,7 @@ class SimWindowTest(SimEngineTestCase):
         self.assertIn("시뮬레이터", self.window.windowTitle())
 
     def test_mouse_drag_putt_camera_view(self):
-        """카메라 보기: 공을 왼쪽으로 50px(= 125mm) 끌었다 놓으면 오른쪽(0도)으로 375mm/s."""
+        """카메라 보기: 공을 왼쪽으로 50px(= 125mm) 끌었다 놓으면 오른쪽(0도)으로 125 x 6 = 750mm/s."""
         from src.ui.main_window import VIEW_CAMERA
 
         self.window._last_view = VIEW_CAMERA
@@ -486,9 +502,100 @@ class SimWindowTest(SimEngineTestCase):
         putt = self.sim.last_putt
         self.assertIsNotNone(putt)
         self.assertAlmostEqual(putt["angle"], 0.0, delta=1.0)
-        self.assertAlmostEqual(putt["speed"], 375.0, delta=15.0)
+        self.assertAlmostEqual(putt["speed"], 750.0, delta=30.0)
+        self.assertFalse(self.window.camera_label.free_drag)  # 놓으면 '영상 밖까지 따라가기'가 꺼진다
         self.run_for(6.0, until=self.finished)
         self.assertTrue(self.finished())
+
+    def _mouse(self, kind, label_point, buttons):
+        """카메라 라벨에 마우스 이벤트를 직접 보낸다 (label_point: 라벨 안 좌표, 밖이어도 됨)."""
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        label = self.window.camera_label
+        local = QPointF(*label_point)
+        event = QMouseEvent(kind, local, label.mapToGlobal(local), Qt.LeftButton, buttons, Qt.NoModifier)
+        handler = {
+            QMouseEvent.Type.MouseButtonPress: label.mousePressEvent,
+            QMouseEvent.Type.MouseMove: label.mouseMoveEvent,
+            QMouseEvent.Type.MouseButtonRelease: label.mouseReleaseEvent,
+        }[kind]
+        handler(event)
+
+    def _show_frame(self, view):
+        """창을 띄우고 지정한 보기로 한 프레임 그려서 라벨에 그림(pixmap)이 있게 한다."""
+        self.window.resize(1400, 760)
+        self.window.show()
+        self.window._view_mode = view
+        self.run_for(FRAME_DT * 2)
+        self.assertEqual(self.window._last_view, view)
+
+    def test_drag_beyond_image_and_window(self):
+        """28단계 보완: 끄는 중 마우스가 영상 여백·창 밖으로 나가도 끈 길이가 계속 늘어난다 (전체 보기)."""
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QMouseEvent
+        from src.ui.main_window import VIEW_MAT
+
+        self._show_frame(VIEW_MAT)
+        label = self.window.camera_label
+        ball = self.sim.ball_mm()
+        width, height = self.window._frame_size
+        ball_label = label.to_label_point((ball[0] / 3000 * width, ball[1] / 1000 * height))
+        Type = QMouseEvent.Type
+        self._mouse(Type.MouseButtonPress, ball_label, Qt.LeftButton)
+        self.assertIsNotNone(self.window._sim_aim)
+        self.assertTrue(label.free_drag)
+        speeds = []
+        # 왼쪽으로 점점 멀리: 영상 왼쪽 끝 -> 라벨(창) 왼쪽 밖 -100, -400px
+        for x in (ball_label[0] - 20, 2, -100, -400):
+            self._mouse(Type.MouseMove, (x, ball_label[1]), Qt.LeftButton)
+            speeds.append(self.window._sim_aim_values()[0])
+        self.assertEqual(speeds, sorted(speeds))  # 계속 늘어남
+        self.assertGreater(speeds[-1], speeds[1] + 500)  # 영상 가장자리에서 멈추지 않음
+        self.assertLess(self.window._sim_aim["mouse"][0], -500)  # 매트 왼쪽 끝(0mm)보다 훨씬 밖까지 계산 (자르지 않음)
+        self._mouse(Type.MouseButtonRelease, (-400, ball_label[1]), Qt.NoButton)
+        putt = self.sim.last_putt
+        self.assertAlmostEqual(putt["angle"], 0.0, delta=1.0)
+        self.assertAlmostEqual(putt["speed"], speeds[-1], delta=1.0)
+        self.assertFalse(label.free_drag)
+
+    def test_calibration_drag_still_inside_only(self):
+        """캘리브레이션 모서리 끌기 등 다른 기능은 예전처럼 영상 안만 받는다 (영상 밖이면 dragged 안 보냄)."""
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QMouseEvent
+        from src.ui.main_window import VIEW_CAMERA
+
+        self._show_frame(VIEW_CAMERA)
+        label = self.window.camera_label
+        self.assertFalse(label.free_drag)
+        dragged, left = [], []
+        label.dragged.connect(lambda x, y: dragged.append((x, y)))
+        label.left.connect(lambda: left.append(1))
+        self._mouse(QMouseEvent.Type.MouseMove, (-50, 10), Qt.LeftButton)
+        self.assertEqual(dragged, [])
+        self.assertEqual(left, [1])
+
+    def test_label_to_frame_unclamped(self):
+        from src.ui.camera_label import label_to_frame
+
+        # 라벨 200x100, 그림 200x100, 프레임 400x200 (2배)
+        self.assertIsNone(label_to_frame((-10, 50), (200, 100), (200, 100), (400, 200)))
+        self.assertEqual(label_to_frame((-10, 50), (200, 100), (200, 100), (400, 200), clamp=False), (-20, 100))
+        self.assertEqual(label_to_frame((250, 50), (200, 100), (200, 100), (400, 200), clamp=False), (500, 100))
+
+    def test_drag_options_saved_to_sim_file(self):
+        """세기 배율·끄는 방식은 시뮬레이터 파일(settings.sim.json)에 저장되고 현장 파일은 그대로."""
+        panel = self.window.sim_panel
+        panel.drag_speed_slider.setValue(80)  # x8.0 (끌지 않고 바꿈 -> 바로 저장)
+        panel.drag_mode_combo.setCurrentIndex(1)  # 밀기
+        saved = json.loads(Path(src.config.SETTINGS_PATH).read_text(encoding="utf-8"))["sim"]
+        self.assertEqual((saved["drag_speed_per_mm"], saved["drag_mode"]), (8.0, "push"))
+        self.assertEqual(self.site_path.read_bytes(), self.site_bytes)
+        self.assertEqual(self.sim.drag_values((340, 500), (440, 500)), (800.0, 0.0))  # 밀기 x8: 100mm -> 800
+        # 다음 시뮬레이터 실행에도 유지된다 (설정 파일을 다시 만들어도 sim 값은 남음)
+        prepare_sim_settings()
+        again = json.loads(Path(src.config.SETTINGS_PATH).read_text(encoding="utf-8"))["sim"]
+        self.assertEqual((again["drag_speed_per_mm"], again["drag_mode"]), (8.0, "push"))
 
     def test_mouse_point_in_mat_view(self):
         """전체 보기: 화면 비율(0~1) = 매트 위 비율. 공에서 먼 곳을 누르면 잡지 않는다."""

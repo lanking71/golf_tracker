@@ -78,8 +78,13 @@ PENDING_REPLACE_S = 4.0
 EFFECT_START_S = 0.3
 OCCLUDE_DURATION_S = (0.2, 0.5)
 CAMERA_DROP_DURATION_S = 0.4
-# 마우스로 칠 때: 끈 길이(mm) x 이 값 = 속도(mm/s). 500mm 끌면 1500mm/s
-DRAG_SPEED_PER_MM = 3.0
+# 마우스로 칠 때: 끈 길이(mm) x 배율 = 속도(mm/s). 배율은 설정 sim.drag_speed_per_mm (기본 6, 조작판 슬라이더)
+# 28단계 보완: 처음에는 3으로 고정이라, 시작 구역 왼쪽 공간(약 340mm)만큼만 당길 수 있어서 약 1000mm/s가 최대였다.
+DRAG_SPEED_PER_MM = 6.0
+DRAG_SPEED_MIN = 2.0  # 슬라이더 범위 (x2 ~ x10)
+DRAG_SPEED_MAX = 10.0
+DRAG_PULL = "pull"  # 당기기: 끈 반대 방향으로 친다 (당구 큐)
+DRAG_PUSH = "push"  # 밀기: 끈 방향 그대로 친다 (공 왼쪽 공간이 좁을 때 편하다)
 
 
 class SimError(ValueError):
@@ -414,10 +419,42 @@ class Simulator:
 
     def putt_from_drag(self, ball_mm, release_mm) -> dict | None:
         """마우스로 공을 끌었다 놓았을 때: 끈 반대 방향으로, 끈 길이에 비례한 속도로 친다 (당구 큐처럼)."""
-        speed, angle = drag_to_putt(ball_mm, release_mm, float(self.config["max_speed"]))
+        speed, angle = self.drag_values(ball_mm, release_mm)
         if speed <= 0:
             return None
         return self.request_putt(speed=speed, angle=angle)
+
+    def drag_values(self, ball_mm, mouse_mm) -> tuple[float, float]:
+        """지금 설정(세기 배율·끄는 방식)으로 끌기 -> (속도, 각도). 끄는 동안 화면 표시에도 쓴다."""
+        return drag_to_putt(
+            ball_mm,
+            mouse_mm,
+            float(self.config["max_speed"]),
+            float(self.config.get("drag_speed_per_mm", DRAG_SPEED_PER_MM)),
+            str(self.config.get("drag_mode", DRAG_PULL)),
+        )
+
+    def set_drag_options(self, speed_per_mm: float | None = None, mode: str | None = None) -> None:
+        """끌기 세기 배율·끄는 방식을 바꾸고 시뮬레이터 설정 파일(settings.sim.json의 sim)에 저장한다.
+
+        시뮬레이터 모드에서는 load_settings/save_settings가 settings.sim.json을 읽고 쓰므로 현장 파일은 그대로다.
+        """
+        if speed_per_mm is not None:
+            self.config["drag_speed_per_mm"] = min(max(float(speed_per_mm), DRAG_SPEED_MIN), DRAG_SPEED_MAX)
+        if mode is not None:
+            if mode not in (DRAG_PULL, DRAG_PUSH):
+                raise SimError("bad_mode")
+            self.config["drag_mode"] = mode
+        settings = src.config.load_settings()
+        sim = settings.setdefault("sim", {})
+        sim["drag_speed_per_mm"] = self.config["drag_speed_per_mm"]
+        sim["drag_mode"] = self.config["drag_mode"]
+        src.config.save_settings(settings)
+        logger.info(
+            "시뮬레이터: 끌기 세기 x%.1f, 방식 %s",
+            self.config["drag_speed_per_mm"],
+            "밀기" if self.config["drag_mode"] == DRAG_PUSH else "당기기",
+        )
 
     def _ball_ready(self) -> bool:
         """공이 가만히 놓여 있고 엔진이 추적 대기(ARMED)인지 = 지금 바로 칠 수 있는지."""
@@ -496,14 +533,22 @@ class Simulator:
         return self.ball.position_at(self.now)
 
 
-def drag_to_putt(ball_mm, release_mm, max_speed: float) -> tuple[float, float]:
-    """끈 방향의 반대쪽으로, 끈 길이(mm) x DRAG_SPEED_PER_MM 속도(최대 max_speed). (속도, 각도) 를 돌려준다."""
+def drag_to_putt(ball_mm, release_mm, max_speed: float, speed_per_mm: float = DRAG_SPEED_PER_MM,
+                 mode: str = DRAG_PULL) -> tuple[float, float]:
+    """마우스로 끈 것 -> (속도 mm/s, 각도 도).
+
+    속도 = 끈 길이(mm) x speed_per_mm (최대 max_speed).
+    방향: mode가 "pull"(당기기)이면 끈 반대쪽 (공을 왼쪽으로 당기면 오른쪽으로 굴러감, 당구 큐처럼),
+          "push"(밀기)이면 끈 방향 그대로 (공에서 컵 쪽으로 끌면 컵 쪽으로 굴러감).
+    """
     dx = ball_mm[0] - release_mm[0]
     dy = ball_mm[1] - release_mm[1]
+    if mode == DRAG_PUSH:
+        dx, dy = -dx, -dy
     length = math.hypot(dx, dy)
     if length < 1.0:
         return 0.0, 0.0
-    speed = min(length * DRAG_SPEED_PER_MM, max_speed)
+    speed = min(length * speed_per_mm, max_speed)
     return round(speed, 1), round(math.degrees(math.atan2(dy, dx)), 2)
 
 

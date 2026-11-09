@@ -166,6 +166,8 @@
         "auto_replace": true,
         "auto_replace_delay": 2.0,
         "place_gap": 0.3,
-        "fps": 60
+        "fps": 60,
+        "drag_speed_per_mm": 6.0,
+        "drag_mode": "pull"
     }
 }

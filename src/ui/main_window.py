@@ -677,6 +677,7 @@ class MainWindow(QMainWindow):
         """오른쪽 클릭: 마지막으로 찍은 점을 취소한다 (색 추출 모드에서는 색 추출 취소)."""
         if self._sim_aim is not None:
             self._sim_aim = None  # 28단계: 끌던 공 놓기 취소 (치지 않음)
+            self.camera_label.free_drag = False
             return
         if self._pick_mode:
             self._cancel_color_pick()
@@ -721,15 +722,16 @@ class MainWindow(QMainWindow):
         if ((point_mm[0] - ball_mm[0]) ** 2 + (point_mm[1] - ball_mm[1]) ** 2) ** 0.5 > GRAB_RADIUS_MM:
             return False
         self._sim_aim = {"ball": ball_mm, "mouse": point_mm}
+        # 28단계 보완: 끄는 동안은 영상 밖·창 밖까지 마우스를 따라간다 (공 왼쪽 공간이 좁아도 세게 칠 수 있게)
+        self.camera_label.free_drag = True
         return True
 
     def _sim_aim_values(self):
         """끄는 중인 (속도, 각도). 끄는 중이 아니면 None."""
         if self._sim_aim is None:
             return None
-        from src.simulator import drag_to_putt
-
-        return drag_to_putt(self._sim_aim["ball"], self._sim_aim["mouse"], float(self.simulator.config["max_speed"]))
+        # 세기 배율·끄는 방식(당기기/밀기)은 시뮬레이터 설정(조작판에서 바꿈)을 따른다
+        return self.simulator.drag_values(self._sim_aim["ball"], self._sim_aim["mouse"])
 
     def _sim_release(self, x: int, y: int) -> None:
         """끌던 공을 놓음: 끈 반대 방향으로, 끈 길이에 비례한 속도로 친다."""
@@ -738,6 +740,7 @@ class MainWindow(QMainWindow):
             self._sim_aim["mouse"] = mouse_mm
         values = self._sim_aim_values()
         self._sim_aim = None
+        self.camera_label.free_drag = False
         if values is None or values[0] <= 0:
             return
         speed, angle = values
@@ -760,7 +763,8 @@ class MainWindow(QMainWindow):
         mouse_px = to_draw(self._sim_aim["mouse"])
         if ball_px is None or mouse_px is None:
             return
-        draw_aim(frame, ball_px, mouse_px, to_draw, self._sim_aim["ball"], values[0], values[1])
+        draw_aim(frame, ball_px, mouse_px, to_draw, self._sim_aim["ball"], values[0], values[1],
+                 float(self.simulator.config["max_speed"]))
 
     def _toggle_sim_mode(self, checked: bool) -> None:
         """설정 메뉴 '시뮬레이터 모드': 프로그램을 다시 시작해서 진짜 <-> 시뮬레이터를 바꾼다.
