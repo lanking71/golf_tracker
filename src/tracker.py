@@ -473,8 +473,32 @@ class Tracker:
         # 공이 움직였다 -> TRACKING 시작.
         # 추적 시작 시각은 마지막으로 가만히 있던 프레임 (그런 프레임이 없었으면 지금).
         started_at = self._armed_still_time if self._armed_still_time is not None else timestamp
+        self._begin_tracking(reference, started_at, [(x, y, timestamp)])
+
+    def mark_still(self, timestamp: float) -> None:
+        """34단계: 추적 대기 중 공이 시작점에 '가만히 있던' 마지막 시각을 직접 알려 준다 (출발 시각 계산용).
+
+        준비 전에 친 퍼팅을 잡을 때, 엔진은 공이 가만히 있던 시각을 알고 있지만 Tracker는 ARMED를 거치지
+        않았으므로 모른다. 그래서 엔진이 넣어 준다.
+        """
+        if self.state == TrackerState.ARMED:
+            self._armed_still_time = timestamp
+
+    def begin_tracking_from(self, points) -> bool:
+        """33단계: 시작점 주변을 벗어난 뒤에 찾은 공 위치들로 추적을 시작한다 (빠른 퍼팅 출발 놓침 보완).
+
+        points: [(x, y, 시각), ...] 출발 뒤 공 위치 (시간 순서). 추적 대기(ARMED)이고 시작점이 있어야 한다.
+        출발 시각은 공이 시작점에 마지막으로 가만히 보였던 시각이다. 시작했으면 True.
+        """
+        if self.state != TrackerState.ARMED or self.start_position is None or not points:
+            return False
+        started_at = self._armed_still_time if self._armed_still_time is not None else points[0][2]
+        return self._begin_tracking(self.start_position, started_at, points)
+
+    def _begin_tracking(self, reference, started_at: float, points) -> bool:
+        """ARMED -> TRACKING 공통 처리. 궤적은 출발 위치 + points로 시작한다."""
         if not self._transition("begin_tracking", TrackerState.TRACKING):
-            return
+            return False
         self.tracking_started_at = started_at
         self.stop_position = None
         self.finish_reason = None
@@ -486,12 +510,12 @@ class Tracker:
         # 궤적은 '출발 위치(가만히 있던 마지막 시각)'와 '지금 위치' 두 점으로 시작한다.
         # (이번 프레임의 add_trajectory_point는 ARMED였을 때 불려서 기록되지 않았으므로
         # 여기서 직접 넣는다.)
-        self.trajectory = [
-            TrajectoryPoint(x=reference[0], y=reference[1], timestamp=started_at),
-            TrajectoryPoint(x=x, y=y, timestamp=timestamp),
-        ]
-        self._last_seen_position = (x, y)
-        self._last_raw_position = (x, y)
+        self.trajectory = [TrajectoryPoint(x=reference[0], y=reference[1], timestamp=started_at)]
+        self.trajectory += [TrajectoryPoint(x=px, y=py, timestamp=t) for px, py, t in points]
+        last_x, last_y, _t = points[-1]
+        self._last_seen_position = (last_x, last_y)
+        self._last_raw_position = (last_x, last_y)
+        return True
 
     @property
     def lost_hole(self):

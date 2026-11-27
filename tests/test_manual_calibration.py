@@ -284,7 +284,7 @@ class EngineStartAndPreviewTests(EngineTestCase):
             self.engine.end_k1_preview()  # 두 번 불러도 한 번만 남는다
         changed_lines = [line for line in logs.output if "처리 조건 바뀜" in line]
         self.assertEqual(len(changed_lines), 1)
-        self.assertIn("k1=-0.30", changed_lines[0])
+        self.assertIn("k1 -0.30", changed_lines[0])
 
 
 if __name__ == "__main__":

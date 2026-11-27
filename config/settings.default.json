@@ -2,11 +2,15 @@
     "camera": {
         "width": 1920,
         "height": 1080,
-        "fps": 0,
+        "fps": 60,
         "use_mjpg": true,
         "rotate": 0,
-        "process_scale": 0.75,
-        "undistort_k1": 0.0
+        "process_scale": 1.0,
+        "threaded": true,
+        "undistort_k1": 0.0,
+        "undistort_k2": 0.0,
+        "fit_to_mat": false,
+        "mat_fit_corners": null
     },
     "detection": {
         "active_profile": "practice",
@@ -64,7 +68,8 @@
     "ball": {
         "diameter_mm": 42.67,
         "area_ratio_min": 0.6,
-        "area_ratio_max": 1.3
+        "area_ratio_max": 1.3,
+        "area_scale": 1.0
     },
     "tracking": {
         "min_move_distance": 6,
@@ -87,7 +92,7 @@
     "static": {
         "enabled": true,
         "scan_duration": 3.0,
-        "still_tolerance_px": 3,
+        "still_tolerance_px": 4,
         "rim_accept_ratio": 0.8,
         "max_area_ratio": 4.0
     },
@@ -96,14 +101,17 @@
         "capture_radius_mm": 60,
         "confirm_duration": 0.5,
         "min_area_ratio": 1.3,
-        "stuck_ball_area_fraction": 0.5
+        "stuck_ball_area_fraction": 0.5,
+        "positions_mm": [],
+        "cup_radius_mm": 54
     },
     "auto": {
         "enabled": true,
         "start_zone": null,
-        "start_zone_radius_mm": 300,
+        "start_zone_radius_mm": 50,
+        "start_zone_margin_mm": 50,
         "anywhere": false,
-        "settle_duration": 1.0,
+        "settle_duration": 0.5,
         "settle_tolerance_mm": 5,
         "min_putt_distance_mm": 100,
         "readdress_timeout": 1.5,
@@ -111,8 +119,8 @@
         "save_results": true
     },
     "calibration": {
-        "mat_width_mm": 3000,
-        "mat_height_mm": 1000,
+        "mat_width_mm": 4420,
+        "mat_height_mm": 1920,
         "filter_outside_mat": true,
         "auto_detect": false,
         "mat_hsv_lower": [

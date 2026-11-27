@@ -52,11 +52,24 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from src.calibration import Calibration, check_corners, detect_mat_corners
 from src.camera import Camera
 from src.config import load_settings, save_settings
-from src.detector import DEFAULT_DETECTION_SETTINGS, BallDetection, BallDetector, ball_settings
+from src.detector import (
+    DEFAULT_DETECTION_SETTINGS,
+    MAX_BALL_AREA_SCALE,
+    MIN_BALL_AREA_SCALE,
+    BallDetection,
+    BallDetector,
+    ball_settings,
+    detect_profile_keys,
+    profiles_from_settings,
+)
 from src.lens import FramePreprocessor
+from src.lens_fit import LensFitResult, fit_lens_from_mat
 from src.search import EMPTY_ROI, SearchPlan, SearchPlanner, _square_roi
 from src.auto_flow import ACTION_ARM, ACTION_DROP, ACTION_READY, AutoFlow
 from src.static_objects import (
+    RADIUS_MARGIN_PX,
+    StaticObject,
+    number_by_position,
     MIN_OBJECT_AREA_PX,
     MIN_OBJECT_AREA_RATIO,
     SCAN_AUTO,
@@ -92,13 +105,35 @@ DEFAULT_HOLE_SETTINGS = {
     "min_area_ratio": 1.3,  # 고정 물체 면적이 공 예상 면적의 이 배수 이상이면 '홀컵'으로 본다
     # 26단계: 홀인 확인 중 컵 자리 덩어리가 '기억한 컵 면적 + 공 예상 면적 x 이 값' 이상이면 공이 붙은 것
     "stuck_ball_area_fraction": 0.5,
+    # 31단계: 마우스로 직접 지정한 홀컵 위치 [[x_mm, y_mm], ...]. 비어 있으면 예전처럼 자동으로 찾은 홀컵을 쓴다
+    "positions_mm": [],
+    # 31단계: 직접 지정한 홀컵의 반경(mm). 규격 컵 지름 108mm
+    "cup_radius_mm": 54,
 }
+# 33단계: 시작 구역 반경의 최솟값(mm). 공(지름 약 43mm)이 들어갈 수는 있어야 한다
+MIN_ZONE_RADIUS_MM = 30.0
+# 33단계: 빠른 퍼팅 출발 놓침 보완 (_try_launch_recovery 설명 참고)
+LAUNCH_SEARCH_WINDOW_S = 0.4  # 추적 대기 중 공이 사라진 뒤 이 시간(초) 동안만 넓게 찾는다
+LAUNCH_MAX_SPEED_MM_S = 7000.0  # 이 속도보다 빠른 퍼팅은 없다고 본다 (찾을 범위 = 이 속도 x 지난 시간)
+# 두 프레임 사이에 '이 속도 x 프레임 간격'(최소 LAUNCH_MIN_STEP_MM)만큼은 움직여야 '굴러가는 공'
+# (가만히 놓인 다른 공은 검출 좌표가 2~5mm 흔들릴 뿐이다). 34단계: 15mm 고정 -> 속도 기준 (느린 퍼팅도 잡게)
+LAUNCH_MIN_SPEED_MM_S = 400.0
+LAUNCH_MIN_STEP_MM = 6.0
+# 34단계: 준비(ARMED) 전에 친 퍼팅 잡기 - 공이 이 시간(초) 이상 가만히 있던 자리에서 굴러 나가면 퍼팅으로 본다
+UNARMED_STILL_MIN_S = 0.2
+# 시간 비교 여유 (0.05초씩 더한 시각이 0.19999...처럼 되는 소수 오차 때문)
+TIME_EPSILON_S = 1e-6
+LAUNCH_DIRECTION_MIN_COS = 0.96  # 시작점에서 본 두 위치의 방향 차이가 약 16도 이내 (한 줄로 굴러감)
+LAUNCH_SPEED_RATIO = (0.35, 2.5)  # 출발~첫 위치 속도와 첫~둘째 위치 속도의 비율 범위
+# 31단계: 직접 지정한 홀컵 근처(컵 반경 x 이 값 안)에 있는 자동 고정 물체는 그 컵을 색으로 찾은 것으로 본다
+MANUAL_HOLE_MATCH_RATIO = 1.5
 # 컵에 붙은 공으로 판단하려면 홀인 확인 중 이 횟수(프레임) 이상 그렇게 보여야 한다 (한 프레임 잡음 무시)
 RIM_STUCK_MIN_FRAMES = 3
 # 매트 영역 검색: 모서리 4점을 감싸는 사각형에 더하는 여유(px). 매트 가장자리의 공이 잘리지 않게
 MAT_ROI_MARGIN_PX = 20
 # 자동 흐름: 시작 구역을 찾을 때 반경에 더하는 여유(mm)
-ZONE_SEARCH_MARGIN_MM = 50
+# 34단계: 50 -> 150. 원 밖에 살짝 놓인 공도 찾아서(화면 표시·안내·준비 전 퍼팅 잡기) 쓴다
+ZONE_SEARCH_MARGIN_MM = 150
 # 화면 안내에 '자리 고쳐 놓기' 문구를 보여줄 시간(초)
 AUTO_NOTICE_S = 3.0
 
@@ -265,6 +300,15 @@ class VisionEngine(QObject):
 
         # 가장 최근 프레임의 정보 (앱 명령 처리와 화면이 읽어 간다)
         self.last_raw_frame: np.ndarray | None = None
+        # 30단계: 카메라가 보낸 '보정 전 원본' (왜곡 자동 맞추기가 매트 테두리를 찾는 데 쓴다)
+        self.last_camera_frame: np.ndarray | None = None
+        # 33단계: 추적 대기(ARMED) 중 공을 마지막으로 본 시각, 넓게 찾기에서 지난 프레임에 찾은 후보들
+        self._armed_seen_at: float | None = None
+        self._launch_prev: dict | None = None
+        # 34단계: 준비 전(공을 기다리는 중) 가만히 있던 공 {"px": 위치, "since": 처음 본 시각, "seen": 마지막으로 본 시각}
+        self._idle_ball: dict | None = None
+        # 34단계: '공이 시작 구역 원 밖에 있음' 안내를 로그에 한 번만 남기려고 기억
+        self._near_miss_logged = False
         # 매트 안에서 인정된 공. '시작 위치 등록'이 이 값을 시작점으로 쓴다.
         self.last_detection: BallDetection | None = None
         # 방금 프레임에서 공을 찾긴 했지만 매트 밖이라 무시했는지
@@ -352,6 +396,9 @@ class VisionEngine(QObject):
         - 처리 중 예상 못 한 오류가 나면 로그에 남기고 이 프레임만 건너뛴다. 엔진이 멈추면
           메인 컨트롤이 응답을 못 받게 되므로 한 프레임의 오류로 전체가 죽으면 안 된다.
         """
+        # 29단계: 시각을 직접 넣지 않았고(평소) 진짜 카메라면, 시각을 '사진을 받은 시각'으로 바꿔 쓴다
+        # (_process_frame 참고). 테스트처럼 now를 직접 넣거나 시뮬레이터면 그 시각을 그대로 쓴다.
+        use_frame_time = now is None and self.simulator is None
         if now is None:
             now = time.time()
         self._clock_hint = now
@@ -360,7 +407,7 @@ class VisionEngine(QObject):
             if self.simulator is not None:
                 # 28단계: 가상 공을 이 시각으로 맞춘다 (가상 카메라가 이 시각의 공 위치를 그린다)
                 self.simulator.step(now)
-            processed = self._process_frame(now)
+            processed = self._process_frame(now, use_frame_time)
         except Exception:
             self.error_count += 1
             # 같은 오류가 프레임마다 반복돼도 로그가 넘치지 않게 일정 간격으로만 남긴다.
@@ -376,18 +423,29 @@ class VisionEngine(QObject):
             self._stats_proc_total += elapsed
             self._stats_proc_max = max(self._stats_proc_max, elapsed)
 
-    def _process_frame(self, now: float) -> bool:
+    def _process_frame(self, now: float, use_frame_time: bool = False) -> bool:
         """프레임 한 장 처리 본체. 프레임을 실제로 처리했으면 True, 카메라에서 못 읽었으면 False."""
         raw = self._read_frame(now)
         if raw is None:
             self._on_no_frame(now)
             return False
 
+        if use_frame_time:
+            # 29단계: 카메라가 '사진을 받은 시각'을 알려 주면 그 시각을 이 프레임의 시각으로 쓴다.
+            # 예전에는 사진을 기다리기 '전'에 시각을 찍어서 실제보다 최대 1프레임(약 17ms) 일렀다.
+            # 공 속도·출발 속도(TRACK LAUNCH)가 이 시각 차이로 계산되므로 정확할수록 좋다.
+            frame_time = getattr(self.camera, "last_frame_time", None)
+            if frame_time is not None:
+                now = frame_time
+                self._clock_hint = now
+
+        self.last_camera_frame = raw
         self._proc_started = time.perf_counter()  # 여기부터가 엔진의 처리 시간 (log_stats용)
         # 전처리: 회전 -> 축소 -> 왜곡 보정. 이후 모든 좌표는 이 프레임 기준이다.
         frame = self.preprocessor.process(raw)
         self._stats_pre_total += time.perf_counter() - self._proc_started
         self._check_processing_changed((frame.shape[1], frame.shape[0]))
+        self._sync_manual_holes()
 
         # (이름은 예전 그대로 last_raw_frame: '그림을 그리기 전' 프레임이라는 뜻. 전처리는 끝난 상태)
         self.last_raw_frame = frame
@@ -451,12 +509,23 @@ class VisionEngine(QObject):
         if finish_reason is not None:
             pass
         elif detection is not None:
+            if was_armed:
+                # 33단계: 추적 대기 중 공을 본 마지막 시각 (빠른 출발을 놓쳤을 때 넓게 찾는 기준)
+                self._armed_seen_at = now
+                self._launch_prev = None
             # TRACKING 상태일 때만 실제로 기록된다 (Tracker가 알아서 상태를 확인한다).
             if self.tracker.add_trajectory_point(detection.x, detection.y, now):
                 self.trajectory_updated.emit()
             finish_reason = self.tracker.update_detection(detection.x, detection.y, now)
         else:
             finish_reason = self.tracker.update_detection(None, None, now)
+            if was_armed and self.tracker.state == TrackerState.ARMED:
+                # 33단계: 시작점 주변에서 공이 사라짐 -> 빠르게 굴러 나갔을 수 있으니 넓게 찾아 본다
+                self._try_launch_recovery(frame, now)
+        if not was_armed:
+            # (넓게 찾기 후보 _launch_prev는 기준 시각(seen_at)과 함께 저장하므로 여기서 지우지 않는다 - 34단계에서
+            #  준비 전 퍼팅 잡기가 같은 기억을 쓴다)
+            self._armed_seen_at = None
 
         if finish_reason is not None and self._check_readdress(finish_reason):
             # 26단계: 퍼팅이 아니라 '자리 고쳐 놓기'였다 -> 결과(RESULT)를 보내지 않고 다시 준비했다
@@ -464,14 +533,10 @@ class VisionEngine(QObject):
 
         if was_armed and self.tracker.state == TrackerState.TRACKING:
             # 이번 프레임에서 공이 움직여 추적이 시작됐다 (ARMED -> TRACKING).
-            # 앱에는 STATUS(TRACKING)보다 먼저 TRACK START 이벤트를 보낸다.
-            logger.info("추적 시작 (시작 위치에서 공이 움직임)")
-            if self.static_collector.active:
-                # 공이 움직이는 중에는 '가만히 있는 물체'를 제대로 모을 수 없다 -> 수집 취소 (이전 목록 유지)
-                self._cancel_static_scan("추적 시작")
-            self.protocol_handler.on_tracking_started(self.tracker.tracking_started_at)
-            self.tracking_started.emit()
-            self.trajectory_updated.emit()
+            self._announce_tracking_started("시작 위치에서 공이 움직임")
+        elif not was_armed and finish_reason is None:
+            # 34단계: 준비(ARMED)가 되기 전에 친 퍼팅도 잡는다
+            self._watch_unarmed_putt(frame, detection, now)
 
         # 앱에 상태 변화·실시간 좌표를 보낸다 (종료 시에는 STATUS(FINISHED) 다음에 RESULT가 간다).
         self.protocol_handler.on_frame(detection, now)
@@ -573,7 +638,7 @@ class VisionEngine(QObject):
           값을 원래대로 되돌리면 저장돼 있던 캘리브레이션이 다시 살아난다.
         """
         self.frame_size = frame_size
-        key = (frame_size, self.preprocessor.undistort_k1)
+        key = (frame_size, self.preprocessor.undistort_k1, self.preprocessor.lens_signature)
         if key == self._checked_processing:
             return
         first_check = self._checked_processing is None
@@ -598,15 +663,13 @@ class VisionEngine(QObject):
     def _log_processing(self) -> None:
         size = self.frame_size
         size_text = f"{size[0]}x{size[1]}" if size else "첫 프레임 전"
-        logger.info(
-            "처리 조건 바뀜 - 처리 프레임 %s, 왜곡 보정 k1=%.2f", size_text, self.preprocessor.undistort_k1
-        )
+        logger.info("처리 조건 바뀜 - 처리 프레임 %s, 왜곡 보정 %s", size_text, self.preprocessor.lens_text())
 
     def _reload_calibration_for_processing(self) -> None:
         """설정 파일의 캘리브레이션을 다시 불러와 지금 처리 조건과 맞는지 검사한다."""
         fresh = Calibration()
         if fresh.is_calibrated() and fresh.matches_processing(
-            self.frame_size, self.preprocessor.undistort_k1
+            self.frame_size, self.preprocessor.undistort_k1, self.preprocessor.lens_signature
         ):
             # 저장된 캘리브레이션이 지금 조건과 맞다 (예: k1을 원래 값으로 되돌림) -> 다시 쓴다
             was_stale = self.calibration_warning is not None
@@ -626,7 +689,7 @@ class VisionEngine(QObject):
         if not self.calibration.is_calibrated():
             return
         k1 = self.preprocessor.undistort_k1
-        if self.calibration.matches_processing(self.frame_size, k1):
+        if self.calibration.matches_processing(self.frame_size, k1, self.preprocessor.lens_signature):
             return
 
         saved_size = self.calibration.frame_size
@@ -634,13 +697,15 @@ class VisionEngine(QObject):
         saved_k1 = self.calibration.undistort_k1
         saved_k1_text = f"{saved_k1:.2f}" if saved_k1 is not None else "기록 없음"
         now_text = f"{self.frame_size[0]}x{self.frame_size[1]}" if self.frame_size else "첫 프레임 전"
+        saved_lens = self.calibration.lens_signature
         logger.warning(
-            "%s (저장: %s, k1=%s / 현재: %s, k1=%.2f) - 캘리브레이션 안 된 상태로 취급합니다",
+            "%s (저장: %s, k1=%s%s / 현재: %s, %s) - 캘리브레이션 안 된 상태로 취급합니다",
             CALIBRATION_STALE_MESSAGE,
             saved_text,
             saved_k1_text,
+            f", {saved_lens}" if saved_lens else "",
             now_text,
-            k1,
+            self.preprocessor.lens_text(),
         )
         self.calibration.invalidate()
         self.calibration_warning = CALIBRATION_STALE_MESSAGE
@@ -653,7 +718,7 @@ class VisionEngine(QObject):
         프레임 크기를 아직 모르면(첫 프레임 전) 저장돼 있던 크기를 그대로 둔다.
         """
         frame_size = self.frame_size if self.frame_size is not None else self.calibration.frame_size
-        self.calibration.stamp(frame_size, self.preprocessor.undistort_k1)
+        self.calibration.stamp(frame_size, self.preprocessor.undistort_k1, self.preprocessor.lens_signature)
         self.calibration.save()
         self.calibration_warning = None
         self._update_calibration_notice()
@@ -678,6 +743,39 @@ class VisionEngine(QObject):
         if preview:
             self._k1_previewing = True
         self.preprocessor.set_undistort_k1(k1)
+
+    def set_lens(self, k1: float, k2: float, fit_to_mat: bool = False, mat_fit_corners=None, preview: bool = False) -> None:
+        """렌즈 값(k1·k2·매트에 맞춰 확대)을 한 번에 바로 바꾼다 (30단계, 설정창 미리보기용).
+
+        set_undistort_k1과 같이 settings.json에는 저장하지 않는다 (설정창의 '저장'이 따로 저장한다).
+        """
+        if preview:
+            self._k1_previewing = True
+        self.preprocessor.set_lens(k1, k2, fit_to_mat, mat_fit_corners)
+
+    def auto_fit_lens(self) -> LensFitResult:
+        """30단계 '왜곡 자동 맞추기': 마지막 원본 프레임에서 매트 테두리를 곧게 펴는 k1·k2를 찾는다.
+
+        값을 바로 적용하지는 않는다. 설정창이 결과를 받아 미리보기로 보여 주고, '저장'을 누르면 저장된다.
+        """
+        raw = self.last_camera_frame
+        if raw is None:
+            return LensFitResult(ok=False, reason="카메라 영상이 없습니다 - 카메라 연결을 확인하세요")
+        frame = self.preprocessor.rotate_only(raw)
+        started = time.perf_counter()
+        result = fit_lens_from_mat(
+            frame,
+            self.calibration.mat_hsv_lower,
+            self.calibration.mat_hsv_upper,
+            self.preprocessor.undistort_k1,
+            self.preprocessor.undistort_k2,
+        )
+        text = result.summary_text(self.calibration.mat_width_mm, self.calibration.mat_height_mm)
+        if result.ok:
+            logger.info("왜곡 자동 맞추기 (%.1f초): %s, 사용한 테두리 점 %s", time.perf_counter() - started, text, result.points_used)
+        else:
+            logger.warning("왜곡 자동 맞추기 실패: %s", text)
+        return result
 
     def end_k1_preview(self) -> None:
         """슬라이더를 놓았거나 저장·취소했을 때: 미뤄 둔 '처리 조건 바뀜' 로그를 한 번만 남긴다."""
@@ -805,13 +903,25 @@ class VisionEngine(QObject):
             # 25단계: 크기 판정(mm 기준 공 크기 등)으로 걸러진 후보 수 (컵 등)
             "size_rejected": self._stats_size_rejected,
         }
+        # 29단계: 카메라 읽기 스레드 통계 (카메라가 실제로 보낸 FPS, 엔진이 처리 못 하고 놓친 사진 수).
+        # 진짜 카메라 + 읽기 스레드일 때만 있다 (가짜·가상 카메라, 스레드 끔이면 None)
+        camera_stats = None
+        take_stats = getattr(self.camera, "take_stats", None)
+        if callable(take_stats):
+            camera_stats = take_stats()
+        camera_text = ""
+        if camera_stats is not None:
+            summary["camera_fps"] = camera_stats["received"] / elapsed if elapsed > 0 else 0.0
+            summary["dropped"] = camera_stats["dropped"]
+            camera_text = f" (카메라 FPS {summary['camera_fps']:.1f}, 놓친 사진 {summary['dropped']}장)"
         frame_text = f"{self.frame_size[0]}x{self.frame_size[1]}" if self.frame_size else "-"
         logger.info(
-            "상태 요약 - FPS %.1f, 처리 시간(프레임을 받은 뒤 전처리~전송) 평균 %.1fms 최대 %.1fms "
+            "상태 요약 - FPS %.1f%s, 처리 시간(프레임을 받은 뒤 전처리~전송) 평균 %.1fms 최대 %.1fms "
             "(그중 전처리 평균 %.1fms, 공 검출 평균 %.1fms, 검색 영역 평균 화면의 %.0f%%%s), "
-            "처리 프레임 %s (scale %.2f, k1 %.2f), "
+            "처리 프레임 %s (scale %.2f, %s), "
             "카메라 %s, 접속 %d대, 상태 %s, 오류 %d번, 크기로 걸러진 후보 %d개, 고정 물체 %d개",
             summary["fps"],
+            camera_text,
             summary["avg_ms"],
             summary["max_ms"],
             summary["pre_avg_ms"],
@@ -820,7 +930,7 @@ class VisionEngine(QObject):
             "" if self.search.enabled else " - 검색 영역 제한 꺼짐",
             frame_text,
             self.preprocessor.process_scale,
-            self.preprocessor.undistort_k1,
+            self.preprocessor.lens_text(),
             "OK" if self.camera_ok else "LOST",
             self.protocol_server.client_count(),
             self.tracker.state.name,
@@ -1162,17 +1272,59 @@ class VisionEngine(QObject):
     def profiles(self) -> tuple[str, dict]:
         """검출 프로필 목록을 돌려준다: (지금 활성화된 프로필의 키, {키: 프로필 설정}).
 
-        설정 파일에 없는 기본 프로필(흰 공, 분홍 공, 연두 공)도 함께 들어 있다.
+        설정 파일에 없는 기본 프로필(흰 공, 분홍 공, 연두 공)도 함께 들어 있다 (35단계: 지운 프로필은 빠진다).
         """
         detection_settings = load_settings().get("detection", {})
-        profiles = {
-            **DEFAULT_DETECTION_SETTINGS["profiles"],
-            **detection_settings.get("profiles", {}),
-        }
+        profiles = profiles_from_settings(detection_settings)
         active_key = detection_settings.get(
             "active_profile", DEFAULT_DETECTION_SETTINGS["active_profile"]
         )
         return active_key, profiles
+
+    def detect_profiles(self) -> list[str]:
+        """35단계: 공을 찾을 때 함께 쓰는 검출 색(프로필 키) 목록."""
+        detection_settings = load_settings().get("detection", {})
+        return detect_profile_keys(detection_settings, profiles_from_settings(detection_settings))
+
+    def set_detect_profiles(self, keys) -> list[str]:
+        """35단계: 함께 쓰는 검출 색을 정하고 저장한다. 하나도 없으면 활성 프로필 하나를 쓴다. 실제로 쓰게 된 목록을 돌려준다."""
+        settings = load_settings()
+        detection = settings.setdefault("detection", {})
+        profiles = profiles_from_settings(detection)
+        detection["detect_profiles"] = [key for key in keys if key in profiles]
+        save_settings(settings)
+        self.reload_detector()
+        used = detect_profile_keys(detection, profiles)
+        logger.info("공 검출 색: %s", ", ".join(profiles[key].get("name", key) for key in used))
+        return used
+
+    def delete_profile(self, key: str) -> str:
+        """35단계: 검출 색(프로필)을 지운다. 반환: "OK" / "unknown_profile" / "last_profile"(마지막 하나는 못 지움).
+
+        기본 프로필(흰 공 등)은 코드·기본값 파일에도 있어서 그냥 지우면 다시 생긴다. 그래서
+        detection.deleted_profiles에 키를 적어 둔다. 활성 프로필이었으면 남은 것 중 첫 번째로 바꾼다.
+        """
+        settings = load_settings()
+        detection = settings.setdefault("detection", {})
+        profiles = profiles_from_settings(detection)
+        if key not in profiles:
+            return "unknown_profile"
+        if len(profiles) <= 1:
+            return "last_profile"
+        name = profiles[key].get("name", key)
+        detection.setdefault("profiles", {}).pop(key, None)
+        deleted = list(detection.get("deleted_profiles") or [])
+        if key not in deleted:
+            deleted.append(key)
+        detection["deleted_profiles"] = deleted
+        detection["detect_profiles"] = [k for k in (detection.get("detect_profiles") or []) if k != key]
+        remaining = [k for k in profiles if k != key]
+        if detection.get("active_profile", DEFAULT_DETECTION_SETTINGS["active_profile"]) == key:
+            detection["active_profile"] = remaining[0]
+        save_settings(settings)
+        self.reload_detector()
+        logger.info("검출 색 삭제: %s", name)
+        return "OK"
 
     def active_profile_name(self) -> str:
         """지금 활성화된 검출 프로필의 표시 이름을 돌려준다."""
@@ -1234,6 +1386,14 @@ class VisionEngine(QObject):
             logger.info("시작 구역 저장: (%.0f, %.0f)mm, 반경 %.0fmm", zone_mm[0], zone_mm[1], self.auto.zone_radius_mm)
         self.auto_changed.emit()
 
+    def set_zone_radius(self, radius_mm: float) -> None:
+        """33단계: 시작 구역 반경(mm)을 바꾸고 현장 파일(auto.start_zone_radius_mm)에 저장한다 (설정창 '시작 구역 지름')."""
+        self.auto.zone_radius_mm = max(MIN_ZONE_RADIUS_MM, float(radius_mm))
+        self._save_auto_settings()
+        logger.info("시작 구역 크기: 지름 %.0fmm", self.auto.zone_radius_mm * 2)
+        self.auto_changed.emit()
+        self.changed.emit()
+
     def _save_auto_settings(self) -> None:
         settings = load_settings()
         settings["auto"] = {**(settings.get("auto") or {}), **self.auto.to_settings()}
@@ -1262,6 +1422,9 @@ class VisionEngine(QObject):
             if self.tracker.finish_hole is not None:
                 reason += f" ({self.tracker.finish_hole}번 컵)"
             return f"결과: {reason} - 다음 퍼팅은 공을 시작 구역에 놓으세요"
+        if state in (TrackerState.READY, TrackerState.FINISHED) and self.auto.near_miss:
+            # 34단계: 공이 가만히 놓였는데 시작 구역 원 밖
+            return "공이 시작 구역 원 밖에 있습니다 - 원 안으로 옮겨 놓으세요 (그대로 쳐도 기록은 됩니다)"
         if state == TrackerState.READY:
             if not self.auto.can_wait_for_ball(self.auto_zone_mm()) and self.tracker.start_position is None:
                 return "시작 위치 등록을 한 번 해 주세요 (자동 모드는 그 자리를 시작 구역으로 기억합니다)"
@@ -1289,6 +1452,11 @@ class VisionEngine(QObject):
             inside_mat=ball_px is not None and self.calibration.is_inside(*ball_px),
             holes_mm=holes_mm,
         )
+        if self.auto.near_miss and not self._near_miss_logged:
+            self._near_miss_logged = True
+            logger.info("자동 흐름: 공이 시작 구역 원 밖에 가만히 있어 준비하지 않습니다 (%s)", _mm_text(ball_mm))
+        elif not self.auto.near_miss:
+            self._near_miss_logged = False
         if action is None:
             return
         if action.kind == ACTION_READY:
@@ -1313,6 +1481,205 @@ class VisionEngine(QObject):
                     "자동 흐름: 추적 대기 중 공이 %.1f초 넘게 안 보여 대기를 풀었습니다 (공을 집어 감)",
                     self.auto.ball_gone_duration,
                 )
+        self.auto_changed.emit()
+        self.changed.emit()
+
+    def _announce_tracking_started(self, why: str) -> None:
+        """추적이 시작됐다고 로그·앱·화면에 알린다. 앱에는 STATUS(TRACKING)보다 먼저 TRACK START 이벤트를 보낸다."""
+        logger.info("추적 시작 (%s)", why)
+        if self.static_collector.active:
+            # 공이 움직이는 중에는 '가만히 있는 물체'를 제대로 모을 수 없다 -> 수집 취소 (이전 목록 유지)
+            self._cancel_static_scan("추적 시작")
+        self.protocol_handler.on_tracking_started(self.tracker.tracking_started_at)
+        self.tracking_started.emit()
+        self.trajectory_updated.emit()
+
+    def _try_launch_recovery(self, frame, now: float) -> None:
+        """33단계: 추적 대기 중 공이 시작점 주변(검색 반경 150mm)에서 갑자기 사라졌을 때, 빠르게 굴러 나간 공을 찾는다.
+
+        왜 필요한가: 추적 대기 중에는 시작점 주변만 찾는다 (다른 공·물체를 퍼팅 시작으로 오해하지 않게).
+        그런데 빠른 퍼팅(초속 3~4m)은 한 프레임에 70~100mm씩 가고, 프레임이 하나라도 빠지면
+        공이 이미 검색 반경 밖에 있다. 그러면 추적이 시작되지 않고, 사람이 다음 공을 같은 자리에
+        놓으면 그 공을 기다리게 돼서 방금 퍼팅은 '검출 안 됨'으로 사라졌다 (현장).
+
+        방법: 공을 마지막으로 본 뒤 LAUNCH_SEARCH_WINDOW_S초 동안, 시작점에서 (검색 반경 + 최대 속도 x 지난 시간)
+        안을 찾는다. 매트 위에 가만히 놓인 다른 공과 헷갈리지 않도록, 연속한 두 프레임의 후보가
+          - 두 번째가 시작점에서 더 멀고, 그 사이 LAUNCH_MIN_STEP_MM 넘게 움직였고 (굴러가는 중)
+          - 시작점에서 본 방향이 거의 같고 (한 줄로 굴러감)
+          - 출발~첫 위치 속도와 첫~둘째 위치 속도가 비슷할 때만 (LAUNCH_SPEED_RATIO)
+        그 공으로 보고 추적을 시작한다. 궤적은 시작점 → 첫 위치 → 둘째 위치로 시작한다.
+        """
+        start = self.tracker.start_position
+        if start is None or self._armed_seen_at is None:
+            return
+        launch = self._find_launch(frame, now, start, self._armed_seen_at)
+        if launch is None or not self.tracker.begin_tracking_from(launch["points"]):
+            return
+        self._continue_search_after_launch(launch, now)
+        logger.info(
+            "빠른 출발을 다시 찾음 - 시작점 주변에서 공이 사라진 뒤 %.0fms에 %.0fmm/s로 굴러가는 공을 찾아 추적을 시작합니다",
+            launch["elapsed"] * 1000,
+            launch["speed"],
+        )
+
+    def _find_launch(self, frame, now: float, start, seen_at: float):
+        """start(px)에 가만히 있던 공이 seen_at 이후 굴러 나갔는지 넓게 찾아 본다 (33단계, 34단계 공용).
+
+        한 번 부를 때마다 이번 프레임의 후보를 기억해 두고, 지난 프레임 후보와 짝이 맞으면
+        {"points": [(x, y, 시각) x 2], "speed": mm/s, "elapsed": 초, "velocity_px": (vx, vy)}를 돌려준다. 아니면 None.
+        짝이 맞는 조건은 _try_launch_recovery 설명 참고.
+        """
+        if not self.calibration.is_calibrated() or self.frame_size is None:
+            return None
+        elapsed = now - seen_at
+        if elapsed <= 0 or elapsed > LAUNCH_SEARCH_WINDOW_S:
+            self._launch_prev = None
+            return None
+        start_mm = self.calibration.pixel_to_real(*start)
+        reach_mm = self.search.idle_radius_mm + LAUNCH_MAX_SPEED_MM_S * elapsed
+        radius = self.calibration.mm_radius_to_px(start, reach_mm) if start_mm is not None else None
+        roi = _square_roi(start, radius, self.frame_size) if radius else None
+        if roi is None:
+            return None
+        x0, y0, width, height = roi
+        blobs = self.detector.find_blobs(
+            frame[y0 : y0 + height, x0 : x0 + width], lambda bx, by: self._expected_ball_area(bx + x0, by + y0)
+        )
+        min_move = self.tracker.arm_move_threshold(start)
+        points = []
+        for blob in blobs:
+            if not blob.accepted:
+                continue
+            x, y = blob.x + x0, blob.y + y0
+            if self.static_objects.objects and self._static_filter(x, y, True):
+                continue
+            if self.calibration.filter_outside_mat and not self.calibration.is_inside(x, y):
+                continue
+            mm = self.calibration.pixel_to_real(x, y)
+            if mm is None:
+                continue
+            distance = math.hypot(mm[0] - start_mm[0], mm[1] - start_mm[1])
+            if distance > reach_mm or math.hypot(x - start[0], y - start[1]) <= min_move:
+                continue
+            points.append(((x, y), mm, distance))
+        previous = self._launch_prev
+        self._launch_prev = {"t": now, "points": points, "seen_at": seen_at}
+        if previous is None or previous.get("seen_at") != seen_at:
+            return None
+
+        first_dt = previous["t"] - seen_at
+        second_dt = now - previous["t"]
+        if first_dt <= 0 or second_dt <= 0:
+            return None
+        min_step = max(LAUNCH_MIN_STEP_MM, LAUNCH_MIN_SPEED_MM_S * second_dt)
+        best = None
+        for p_px, p_mm, p_dist in previous["points"]:
+            for c_px, c_mm, c_dist in points:
+                step = math.hypot(c_mm[0] - p_mm[0], c_mm[1] - p_mm[1])
+                if step < min_step or c_dist <= p_dist:
+                    continue
+                cos = (
+                    (p_mm[0] - start_mm[0]) * (c_mm[0] - start_mm[0]) + (p_mm[1] - start_mm[1]) * (c_mm[1] - start_mm[1])
+                ) / (p_dist * c_dist)
+                if cos < LAUNCH_DIRECTION_MIN_COS:
+                    continue
+                ratio = (step / second_dt) / (p_dist / first_dt)
+                if not LAUNCH_SPEED_RATIO[0] <= ratio <= LAUNCH_SPEED_RATIO[1]:
+                    continue
+                score = abs(math.log(ratio)) + (1.0 - cos)
+                if best is None or score < best[0]:
+                    best = (score, p_px, c_px, step / second_dt)
+        if best is None:
+            return None
+        _score, p_px, c_px, speed = best
+        self._launch_prev = None
+        return {
+            "points": [
+                (int(round(p_px[0])), int(round(p_px[1])), previous["t"]),
+                (int(round(c_px[0])), int(round(c_px[1])), now),
+            ],
+            "speed": speed,
+            "elapsed": elapsed,
+            "velocity_px": ((c_px[0] - p_px[0]) / second_dt, (c_px[1] - p_px[1]) / second_dt),
+        }
+
+    def _continue_search_after_launch(self, launch: dict, now: float) -> None:
+        """다음 프레임부터 예상 위치 주변을 찾도록 검색 계획에 위치·속도를 넣어 준다."""
+        x, y, _t = launch["points"][-1]
+        self.search.last_position = (float(x), float(y))
+        self.search.last_time = now
+        self.search.velocity = launch["velocity_px"]
+        self.search.lost_frames = 0
+
+    def _waiting_for_ball(self) -> bool:
+        """자동 흐름이 공이 놓이기를 기다리는 중인지 (시작점 없는 READY, 결과가 나온 FINISHED)."""
+        state = self.tracker.state
+        return self._auto_active() and (
+            (state == TrackerState.READY and self.tracker.start_position is None) or state == TrackerState.FINISHED
+        )
+
+    def _watch_unarmed_putt(self, frame, detection, now: float) -> None:
+        """34단계: 준비(ARMED)가 되기 전에 친 퍼팅을 잡는다.
+
+        왜 필요한가: 다음 퍼팅 준비는 공이 시작 구역 원 안에 0.5초 가만히 있어야 된다. 그런데
+          - 공을 놓자마자 치거나, 퍼터 헤드가 공을 가리고 있거나,
+          - 공을 원 가장자리 살짝 밖에 놓으면
+        준비가 안 된 채로 퍼팅을 해서 그 퍼팅이 통째로 빠졌다 (현장: 가끔 검출·궤적이 안 됨).
+
+        방법: 공을 기다리는 동안(시작 구역 + 150mm 안을 찾는 중), 공이 UNARMED_STILL_MIN_S(0.2초) 이상 가만히 있던
+        자리를 기억해 둔다. 그 공이 그 자리를 벗어나면, 추적 대기 때와 같은 방법(_find_launch)으로 한 줄로
+        굴러 나가는 공인지 확인하고, 맞으면 그 자리를 시작점으로 등록하고 바로 추적을 시작한다.
+        공을 손으로 집어 가면(굴러가는 공이 없음) 아무것도 하지 않는다.
+        """
+        if not self._waiting_for_ball():
+            self._idle_ball = None
+            return
+        ball = self._idle_ball
+        if detection is not None:
+            position = (detection.x, detection.y)
+            tolerance = self.calibration.mm_radius_to_px(position, self.auto.settle_tolerance_mm) or 3.0
+            if ball is not None and math.hypot(position[0] - ball["px"][0], position[1] - ball["px"][1]) <= max(tolerance, 2.0):
+                ball["seen"] = now  # 그 자리에 그대로 있다
+                self._launch_prev = None
+                return
+            if ball is None or ball["seen"] - ball["since"] < UNARMED_STILL_MIN_S - TIME_EPSILON_S or now - ball["seen"] > LAUNCH_SEARCH_WINDOW_S:
+                # 가만히 있던 공이 없다 -> 지금 위치를 새 기준으로 (놓는 중이거나 굴러가는 중일 수 있다)
+                self._idle_ball = {"px": position, "since": now, "seen": now}
+                self._launch_prev = None
+                return
+        elif ball is None:
+            return
+        if ball["seen"] - ball["since"] < UNARMED_STILL_MIN_S - TIME_EPSILON_S:
+            if now - ball["seen"] > LAUNCH_SEARCH_WINDOW_S:
+                self._idle_ball = None
+            return
+        # 가만히 있던 공이 자리를 벗어났다 (또는 안 보인다) -> 굴러 나갔는지 넓게 찾아 본다
+        launch = self._find_launch(frame, now, ball["px"], ball["seen"])
+        if launch is None:
+            if now - ball["seen"] > LAUNCH_SEARCH_WINDOW_S:
+                self._idle_ball = None  # 굴러간 공이 없다 (집어 감 등)
+            return
+        start = ball["px"]
+        keep = self.tracker.state == TrackerState.FINISHED
+        self._idle_ball = None
+        if not (
+            self.tracker.register_start_position(start[0], start[1], keep_previous=keep)
+            and self.tracker.start_tracking(keep_previous=keep)
+        ):
+            return
+        self.tracker.mark_still(ball["seen"])
+        if not self.tracker.begin_tracking_from(launch["points"]):
+            return
+        self.auto.reset()
+        self.search.reset()
+        self._continue_search_after_launch(launch, now)
+        start_mm = self.calibration.pixel_to_real(*start)
+        if start_mm is not None:
+            self.protocol_handler.on_auto_init(start_mm)
+        self._announce_tracking_started(
+            f"준비 전에 친 퍼팅 - 가만히 있던 자리 ({start_mm[0]:.0f}, {start_mm[1]:.0f})mm에서 "
+            f"{launch['speed']:.0f}mm/s로 굴러 나감" if start_mm is not None else "준비 전에 친 퍼팅"
+        )
         self.auto_changed.emit()
         self.changed.emit()
 
@@ -1416,6 +1783,10 @@ class VisionEngine(QObject):
         settings = load_settings()
         self.ball = ball_settings(settings.get("ball"))
         self.hole_settings = {**DEFAULT_HOLE_SETTINGS, **(settings.get("hole") or {})}
+        # 31단계: 마우스로 직접 지정한 홀컵 위치(mm). 매트 좌표라서 렌즈·캘리브레이션을 다시 해도 그대로 쓴다
+        self.manual_holes_mm: list[tuple[float, float]] = _parse_points_mm(self.hole_settings.get("positions_mm"))
+        self._manual_holes_version = getattr(self, "_manual_holes_version", 0) + 1
+        self._manual_holes_key = None
         self.static_config = static_settings(settings.get("static"))
         self.static_objects = StaticObjectMap.from_settings(
             settings.get("static_objects"), self.static_config["rim_accept_ratio"]
@@ -1435,17 +1806,37 @@ class VisionEngine(QObject):
 
         화면 전체를 찾을 때는 덩어리(매트 잔털 등)가 많아서 매번 계산하면 느려진다. 예상 면적은
         위치에 따라 천천히 바뀌므로 16px 칸 단위로 한 번만 계산해서 기억해 둔다. 캘리브레이션이나
-        공 지름이 바뀌면 기억을 비운다.
+        공 지름·크기 보정 배율이 바뀌면 기억을 비운다.
+        32단계: 계산한 면적에 공 크기 보정 배율(ball.area_scale)을 곱한다 (흰 공 빛 번짐 등).
         """
-        key_owner = (id(self.calibration.matrix), self.ball["diameter_mm"])
+        scale = _ball_area_scale(self.ball)
+        key_owner = (id(self.calibration.matrix), self.ball["diameter_mm"], scale)
         if getattr(self, "_area_cache_owner", None) != key_owner:
             self._area_cache_owner = key_owner
             self._area_cache = {}
         cell = (int(x) // AREA_CACHE_CELL_PX, int(y) // AREA_CACHE_CELL_PX)
         if cell not in self._area_cache:
             center = ((cell[0] + 0.5) * AREA_CACHE_CELL_PX, (cell[1] + 0.5) * AREA_CACHE_CELL_PX)
-            self._area_cache[cell] = self.calibration.expected_ball_area_px(center, self.ball["diameter_mm"])
+            area = self.calibration.expected_ball_area_px(center, self.ball["diameter_mm"])
+            self._area_cache[cell] = area * scale if area else area
         return self._area_cache[cell]
+
+    def set_ball_area_scale(self, scale: float) -> float:
+        """32단계: 공 크기 보정 배율을 정하고 현장 파일(ball.area_scale)에 저장한다. 실제로 적용한 값을 돌려준다.
+
+        색 잡기에서 공을 클릭했을 때 '실제로 잡힌 공 면적 / 계산한 공 면적'으로 부른다.
+        """
+        scale = min(MAX_BALL_AREA_SCALE, max(MIN_BALL_AREA_SCALE, float(scale)))
+        old = _ball_area_scale(self.ball)
+        self.ball["area_scale"] = round(scale, 3)
+        settings = load_settings()
+        settings.setdefault("ball", {})["area_scale"] = self.ball["area_scale"]
+        save_settings(settings)
+        logger.info("공 크기 보정 배율 x%.2f -> x%.2f (화면에서 실제로 잡히는 공 크기에 맞춤)", old, self.ball["area_scale"])
+        # 35단계: 검출기도 이 기본 배율을 알고 있어야 색마다의 배율을 바르게 계산한다
+        self.reload_detector()
+        self.changed.emit()
+        return self.ball["area_scale"]
 
     def _ball_radius_px(self, x: float, y: float) -> float | None:
         """(x, y) 위치에서 공 반경(px). 예상 면적에서 거꾸로 구한다 (넓이 = 원주율 x 반경²)."""
@@ -1488,6 +1879,166 @@ class VisionEngine(QObject):
                 best_distance, best = distance, (hole.hole, (hole.x, hole.y))
         return best
 
+    # ------------------------------------------------------------------
+    # 31단계: 마우스로 직접 지정한 홀컵
+    # ------------------------------------------------------------------
+    def _sync_manual_holes(self, force: bool = False) -> None:
+        """직접 지정한 홀컵(mm)을 지금 캘리브레이션으로 화면 좌표(px)의 고정 물체로 만들어 넣는다.
+
+        왜 이렇게 하나: 자동 찾기는 '공 색'으로 찾아서, 색이 있는 컵(분홍·연두)은 못 찾고 공 색과 비슷한
+        다른 물체(흰 테이프 등)를 컵으로 잡기도 했다. 그래서 컵 위치는 사람이 마우스로 정하고(mm로 저장),
+        엔진은 그 위치를 캘리브레이션으로 화면 좌표로 바꿔 홀컵으로 쓴다.
+
+        - 직접 지정한 홀컵이 하나라도 있으면 자동으로 찾은 홀컵은 홀컵으로 쓰지 않는다 (hole = None).
+          자동으로 찾은 물체 자체는 그대로 둔다 -> 그 자리에서 나온 후보를 공으로 보지 않는 '걸러내기'는 계속된다.
+        - 컵 반경은 hole.cup_radius_mm(기본 54mm). 그 컵을 자동 찾기도 색으로 찾았다면(흰 컵) 그 면적을
+          컵 면적으로 쓴다 (컵에 붙은 공 판정이 '기억한 컵 면적'을 기준으로 하기 때문). 못 찾았으면 0.
+        - 매 프레임 불리지만, 고정 물체 목록·캘리브레이션·홀컵 목록이 그대로면 아무것도 하지 않는다.
+        """
+        calibrated = self.calibration.is_calibrated()
+        key = (id(self.static_objects), id(self.calibration.matrix) if calibrated else None, self._manual_holes_version)
+        if not force and key == self._manual_holes_key:
+            return
+        self._manual_holes_key = key
+        base = [obj for obj in self.static_objects.objects if not obj.manual]
+        if not self.manual_holes_mm:
+            self.static_objects.objects = base
+            return
+        cup_radius_mm = float(self.hole_settings.get("cup_radius_mm", DEFAULT_HOLE_SETTINGS["cup_radius_mm"]))
+        made = []
+        if calibrated:
+            for x_mm, y_mm in self.manual_holes_mm:
+                center = self.calibration.real_to_pixel(x_mm, y_mm)
+                radius = self.calibration.mm_radius_to_px(center, cup_radius_mm) if center is not None else None
+                if not radius:
+                    continue
+                made.append(
+                    StaticObject(
+                        x=float(center[0]), y=float(center[1]), radius=float(radius) + RADIUS_MARGIN_PX,
+                        area=0.0, x_mm=x_mm, y_mm=y_mm, manual=True,
+                    )
+                )
+            number_by_position(made)
+        for obj in base:
+            obj.hole = None  # 자동으로 찾은 홀컵은 쓰지 않는다 (걸러내기용 고정 물체로만 남긴다)
+        for hole in made:
+            near = [obj for obj in base if math.hypot(obj.x - hole.x, obj.y - hole.y) <= hole.radius * MANUAL_HOLE_MATCH_RATIO]
+            if near:
+                hole.area = max(obj.area for obj in near)
+        self.static_objects.objects = base + made
+
+    def hole_positions_mm(self) -> list[tuple[float, float]]:
+        """직접 지정한 홀컵 위치(mm) 목록 (복사본)."""
+        return list(self.manual_holes_mm)
+
+    def nearest_manual_hole(self, x_mm: float, y_mm: float, max_distance_mm: float) -> int | None:
+        """(x_mm, y_mm)에서 max_distance_mm 안에 있는 가장 가까운 직접 지정 홀컵의 순번 (없으면 None)."""
+        best, best_distance = None, max_distance_mm
+        for index, (hx, hy) in enumerate(self.manual_holes_mm):
+            distance = math.hypot(hx - x_mm, hy - y_mm)
+            if distance <= best_distance:
+                best, best_distance = index, distance
+        return best
+
+    def add_manual_hole(self, x_mm: float, y_mm: float) -> None:
+        """홀컵을 하나 추가한다 (홀컵 지정 모드에서 빈 곳 클릭)."""
+        self.manual_holes_mm.append((float(x_mm), float(y_mm)))
+        logger.info("홀컵 추가: (%.0f, %.0f)mm - 지금 %d개", x_mm, y_mm, len(self.manual_holes_mm))
+        self._save_manual_holes()
+
+    def move_manual_hole(self, index: int, x_mm: float, y_mm: float) -> None:
+        """홀컵을 옮긴다 (홀컵 지정 모드에서 끌어서 놓기)."""
+        if not 0 <= index < len(self.manual_holes_mm):
+            return
+        self.manual_holes_mm[index] = (float(x_mm), float(y_mm))
+        logger.info("홀컵 옮김: (%.0f, %.0f)mm", x_mm, y_mm)
+        self._save_manual_holes()
+
+    def remove_manual_hole(self, index: int) -> None:
+        """홀컵을 지운다 (홀컵 지정 모드에서 오른쪽 클릭)."""
+        if not 0 <= index < len(self.manual_holes_mm):
+            return
+        x_mm, y_mm = self.manual_holes_mm.pop(index)
+        logger.info("홀컵 지움: (%.0f, %.0f)mm - 지금 %d개", x_mm, y_mm, len(self.manual_holes_mm))
+        self._save_manual_holes()
+
+    def _save_manual_holes(self) -> None:
+        """홀컵 목록을 현장 파일(hole.positions_mm)에 저장하고 화면 좌표 홀컵을 다시 만든다."""
+        settings = load_settings()
+        hole = settings.setdefault("hole", {})
+        hole["positions_mm"] = [[round(x, 1), round(y, 1)] for x, y in self.manual_holes_mm]
+        save_settings(settings)
+        self.hole_settings["positions_mm"] = hole["positions_mm"]
+        self._manual_holes_version += 1
+        self._sync_manual_holes()
+        self.changed.emit()
+
+    # ------------------------------------------------------------------
+    # 31단계: 화면 회전 (퍼팅을 화면 왼쪽에서 하도록 180도 돌리기)
+    # ------------------------------------------------------------------
+    def set_rotation(self, degrees: int) -> bool:
+        """화면 회전(camera.rotate)을 바꾸고 저장한다. 바뀌었으면 True.
+
+        180도로 돌리면 화면의 왼쪽 위가 오른쪽 아래가 된다. 그래서 mm로 저장해 둔 위치들도 함께 옮긴다:
+          - 시작 구역(auto.start_zone), 직접 지정한 홀컵(hole.positions_mm): (x, y) -> (매트 가로 - x, 매트 세로 - y)
+          - 매트에 맞춰 확대의 모서리(camera.mat_fit_corners, 화면 비율): (x, y) -> (1 - x, 1 - y)
+          - 캘리브레이션 모서리(px): 화면 가운데를 중심으로 돌려서 다시 저장한다 (아래 설명). 고정 물체는 다시 모은다.
+        회전은 렌즈 조건(lens_signature)에도 들어 있어서, 캘리브레이션이 없던 경우 등은 자동으로 '다시 해야 함'이 된다.
+        180도 차이가 아닌 회전(90/270도)은 위치를 옮기지 않는다 (매트 가로·세로가 바뀌어 맞출 수 없음 -> 다시 캘리브레이션).
+        """
+        degrees = int(degrees) % 360
+        old = self.preprocessor.rotate
+        if degrees == old:
+            return False
+        flip = (degrees - old) % 360 == 180
+        settings = load_settings()
+        camera = settings.setdefault("camera", {})
+        camera["rotate"] = degrees
+        pre = self.preprocessor
+        corners = pre.mat_fit_corners
+        if flip and corners is not None:
+            corners = [[1.0 - x, 1.0 - y] for x, y in corners]
+            camera["mat_fit_corners"] = corners
+        if flip:
+            width_mm = float(self.calibration.mat_width_mm)
+            height_mm = float(self.calibration.mat_height_mm)
+            if self.auto.start_zone is not None:
+                zx, zy = self.auto.start_zone
+                self.auto.start_zone = (width_mm - zx, height_mm - zy)
+                settings["auto"] = {**(settings.get("auto") or {}), **self.auto.to_settings()}
+            if self.manual_holes_mm:
+                self.manual_holes_mm = [(width_mm - x, height_mm - y) for x, y in self.manual_holes_mm]
+                points = [[round(x, 1), round(y, 1)] for x, y in self.manual_holes_mm]
+                settings.setdefault("hole", {})["positions_mm"] = points
+                self.hole_settings["positions_mm"] = points
+                self._manual_holes_version += 1
+        save_settings(settings)
+        pre.rotate = degrees
+        pre.set_lens(pre.undistort_k1, pre.undistort_k2, pre.fit_to_mat, corners)
+
+        # 180도 회전이면 캘리브레이션 모서리도 그대로 돌려서 쓸 수 있다: 렌즈 보정은 화면 가운데를 중심으로
+        # 대칭이라, 회전한 뒤 보정한 화면 = 보정한 화면을 180도 돌린 것과 같다. 픽셀 (x, y) -> (폭-1-x, 높이-1-y).
+        # 돌리면 왼쪽 위 모서리가 오른쪽 아래로 가므로 순서도 바꾼다 (새 좌상 = 예전 우하 ...).
+        # 그래서 회전 뒤에 캘리브레이션을 다시 하지 않아도 된다 (고정 물체는 _save_calibration이 다시 모은다).
+        moved_calibration = False
+        if flip and self.calibration.is_calibrated() and self.frame_size and len(self.calibration.corners) == 4:
+            width, height = self.frame_size
+            old_corners = list(self.calibration.corners)
+            turned = [(width - 1 - x, height - 1 - y) for x, y in old_corners]
+            self.calibration.set_corners([turned[2], turned[3], turned[0], turned[1]])
+            self._save_calibration()
+            moved_calibration = True
+        logger.info(
+            "화면 회전 %d도 -> %d도%s%s",
+            old,
+            degrees,
+            " (시작 구역·홀컵 위치도 함께 옮김)" if flip else "",
+            " - 캘리브레이션 모서리도 함께 돌렸습니다" if moved_calibration else " - 캘리브레이션을 다시 해야 합니다",
+        )
+        self.auto_changed.emit()
+        self.changed.emit()
+        return True
+
     def hole_list(self) -> list[dict]:
         """홀컵 목록 [{id, x_mm, y_mm}] (프로토콜 HELLO.holes용). 캘리브레이션 전이면 mm는 null."""
         result = []
@@ -1507,7 +2058,9 @@ class VisionEngine(QObject):
         조건을 되돌리면 다시 쓸 수 있게).
         """
         saved = self._saved_static_objects
-        valid = saved.matches_processing(self.frame_size, self.preprocessor.undistort_k1)
+        valid = saved.matches_processing(
+            self.frame_size, self.preprocessor.undistort_k1, self.preprocessor.lens_signature
+        )
         if valid:
             if self.static_objects is not saved:
                 self.static_objects = saved
@@ -1642,12 +2195,15 @@ class VisionEngine(QObject):
             self.frame_size,
             self.preprocessor.undistort_k1,
             self.static_config["rim_accept_ratio"],
+            self.preprocessor.lens_signature,
         )
         self.static_objects = new_map
         self._saved_static_objects = new_map
         settings = load_settings()
         settings["static_objects"] = new_map.to_settings()
         save_settings(settings)
+        # 31단계: 직접 지정한 홀컵이 있으면 자동으로 찾은 홀컵 대신 그것을 쓴다 (아래 로그·화면 안내도 그 기준)
+        self._sync_manual_holes()
 
         holes = new_map.holes()
         logger.info("고정 물체 수집 완료 - %d개 (그중 홀컵 %d개)", len(objects), len(holes))
@@ -1702,3 +2258,31 @@ def _roi_ratio(roi, frame_size) -> float:
 def _is_positive_number(value) -> bool:
     """0보다 큰 JSON 숫자인지 (True/False는 파이썬에서 int지만 숫자로 보지 않는다)."""
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _parse_points_mm(value) -> list[tuple[float, float]]:
+    """설정의 [[x, y], ...] 목록을 읽는다. 형식이 틀린 항목은 건너뛴다."""
+    points = []
+    if not isinstance(value, (list, tuple)):
+        return points
+    for item in value:
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in item)
+        ):
+            points.append((float(item[0]), float(item[1])))
+    return points
+
+
+def _ball_area_scale(ball: dict) -> float:
+    """설정의 공 크기 보정 배율 (숫자가 아니거나 0 이하면 1.0)."""
+    value = ball.get("area_scale", 1.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return 1.0
+    return float(value)
+
+
+def _mm_text(point) -> str:
+    """로그용 mm 좌표 글자."""
+    return "-" if point is None else f"({point[0]:.0f}, {point[1]:.0f})mm"

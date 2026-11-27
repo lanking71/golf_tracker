@@ -85,6 +85,8 @@ class StaticObject:
     hole: int | None = None  # 홀 번호 (홀컵이 아니면 None)
     x_mm: float | None = None  # 매트 좌표 (캘리브레이션이 있을 때)
     y_mm: float | None = None
+    # 31단계: 사용자가 마우스로 직접 지정한 홀컵인지 (엔진이 hole.positions_mm에서 만든다. 저장하지 않음)
+    manual: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -119,6 +121,8 @@ class StaticObjectMap:
     undistort_k1: float | None = None
     # 테두리에 붙은 공 인정 기준 (DEFAULT_STATIC_SETTINGS["rim_accept_ratio"])
     rim_accept_ratio: float = DEFAULT_STATIC_SETTINGS["rim_accept_ratio"]
+    # 30단계: k1 말고 나머지 렌즈 조건(k2·매트에 맞춰 확대). src/lens.py의 lens_signature
+    lens_signature: str = ""
 
     # ------------------------------------------------------------------
     # 저장 / 불러오기
@@ -137,22 +141,28 @@ class StaticObjectMap:
             result.frame_size = (int(size[0]), int(size[1])) if size else None
             k1 = data.get("undistort_k1")
             result.undistort_k1 = float(k1) if isinstance(k1, (int, float)) and not isinstance(k1, bool) else None
+            lens = data.get("lens_signature", "")
+            result.lens_signature = lens if isinstance(lens, str) else ""
         except (TypeError, ValueError, KeyError, IndexError):
             return StaticObjectMap(rim_accept_ratio=result.rim_accept_ratio)
         return result
 
     def to_settings(self) -> dict:
         return {
-            "objects": [obj.to_dict() for obj in self.objects],
+            # 직접 지정한 홀컵(manual)은 hole.positions_mm에 mm로 따로 저장되므로 여기에는 넣지 않는다
+            "objects": [obj.to_dict() for obj in self.objects if not obj.manual],
             "frame_size": list(self.frame_size) if self.frame_size else None,
             "undistort_k1": self.undistort_k1,
+            "lens_signature": self.lens_signature,
         }
 
-    def matches_processing(self, frame_size, undistort_k1: float) -> bool:
-        """이 목록을 만든 처리 조건(프레임 크기·k1)이 지금과 같은지. 기록이 없으면 False."""
+    def matches_processing(self, frame_size, undistort_k1: float, lens_signature: str = "") -> bool:
+        """이 목록을 만든 처리 조건(프레임 크기·k1·나머지 렌즈 조건)이 지금과 같은지. 기록이 없으면 False."""
         if self.frame_size is None or self.undistort_k1 is None:
             return False
         if abs(self.undistort_k1 - float(undistort_k1)) > 1e-9:
+            return False
+        if self.lens_signature != (lens_signature or ""):
             return False
         if frame_size is not None and tuple(frame_size) != self.frame_size:
             return False
@@ -334,7 +344,12 @@ def number_holes(objects: list[StaticObject], expected_area_at, to_mm, min_area_
         if obj.area >= expected * min_area_ratio:
             holes.append(obj)
     # 위 -> 아래로 먼저 정렬한 뒤, y 차이가 작은 것끼리는 같은 줄로 보고 왼쪽 -> 오른쪽
-    holes.sort(key=lambda obj: obj.y_mm)
+    number_by_position(holes)
+
+
+def number_by_position(holes: list[StaticObject]) -> None:
+    """홀 번호를 붙인다: 매트 위 -> 아래, 같은 높이(HOLE_ROW_TOLERANCE_MM 이내)면 왼쪽 -> 오른쪽 (x_mm, y_mm 필요)."""
+    holes = sorted(holes, key=lambda obj: obj.y_mm)
     rows: list[list[StaticObject]] = []
     for obj in holes:
         if rows and abs(obj.y_mm - rows[-1][0].y_mm) <= HOLE_ROW_TOLERANCE_MM:

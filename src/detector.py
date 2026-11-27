@@ -108,12 +108,69 @@ DEFAULT_BALL_SETTINGS = {
     "diameter_mm": 42.67,  # 골프공 규격 지름(mm)
     "area_ratio_min": 0.6,  # 예상 면적 대비 최소 비율
     "area_ratio_max": 1.3,  # 예상 면적 대비 최대 비율 (컵 x1.44~2.1은 걸러짐)
+    # 32단계: 공 크기 보정 배율. '캘리브레이션으로 계산한 공 면적' x 이 값 = 화면에서 공이 실제로 잡히는 면적.
+    # 흰 공은 밝아서 주변으로 번져 보이고(빛 번짐), 초점이 조금만 흐려도 실제(42.67mm)보다 크게 잡힌다.
+    # 새 카메라(줌 조정 후)에서 공이 계산값의 약 1.7배로 잡혀 '크기가 안 맞다'며 모두 걸러졌다.
+    # 색 잡기에서 공을 클릭하면 실제로 잡힌 크기로 자동으로 맞춘다 (src/ui/main_window.py).
+    "area_scale": 1.0,
 }
+# 32단계: 공 크기 보정 배율로 받아들이는 범위 (클릭 실수로 엉뚱한 값이 들어가지 않게)
+MIN_BALL_AREA_SCALE = 0.5
+MAX_BALL_AREA_SCALE = 3.0
 
 # 후보가 공이 아니라고 본 이유 (디버그 표시 색을 정할 때 쓴다)
 REJECT_SIZE = "size"  # 면적이 공 크기와 맞지 않음 (주황)
 REJECT_SHAPE = "shape"  # 원형도가 낮음 (찌그러짐)
 REJECT_STATIC = "static"  # 고정 물체(컵·티) 자리 (파랑)
+
+
+def profiles_from_settings(detection: dict | None) -> dict:
+    """35단계: 검출 프로필 목록 = 기본 프로필 + 설정 파일 프로필 - 지운 프로필(deleted_profiles).
+
+    기본 프로필(흰 공·분홍 공·연두 공)은 코드와 기본값 파일에 들어 있어서, 설정 파일에서 지워도
+    다시 채워졌다. 그래서 지운 키를 deleted_profiles에 따로 기억해 두고 여기서 뺀다.
+    """
+    detection = detection or {}
+    profiles = {**DEFAULT_DETECTION_SETTINGS["profiles"], **(detection.get("profiles") or {})}
+    deleted = detection.get("deleted_profiles") or []
+    return {key: profile for key, profile in profiles.items() if key not in deleted}
+
+
+def detect_profile_keys(detection: dict | None, profiles: dict) -> list[str]:
+    """35단계: 공을 찾을 때 함께 쓰는 검출 색(프로필 키) 목록.
+
+    설정 detection.detect_profiles에 적힌 것 중 지금 있는 것만. 없거나 비어 있으면 예전처럼
+    활성 프로필 하나만 쓴다 (활성 프로필도 없으면 첫 번째 프로필).
+    """
+    detection = detection or {}
+    keys = [key for key in (detection.get("detect_profiles") or []) if key in profiles]
+    if keys:
+        return keys
+    active = detection.get("active_profile", DEFAULT_DETECTION_SETTINGS["active_profile"])
+    if active in profiles:
+        return [active]
+    return list(profiles)[:1]
+
+
+def mask_from_hsv(hsv: np.ndarray, hsv_lower, hsv_upper) -> np.ndarray:
+    """블러를 건 HSV 영상에서 마스크를 만들고 잡티를 정리한다 (build_mask의 뒷부분, 35단계에서 분리).
+
+    여러 색을 함께 찾을 때 블러·HSV 변환은 한 번만 하고 색마다 이 함수만 부른다 (빠르게).
+    """
+    mask = hsv_in_range(hsv, hsv_lower, hsv_upper)
+    kernel = np.ones(MORPH_KERNEL_SIZE, np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+
+def _scaled_expected(expected_area, scale: float):
+    """35단계: '위치 -> 예상 면적' 함수에 배율을 곱한 새 함수를 만든다 (색마다 공 크기 보정이 다를 때)."""
+
+    def scaled(x, y):
+        area = expected_area(x, y)
+        return area * scale if area else area
+
+    return scaled
 
 
 def ball_settings(loaded: dict | None) -> dict:
@@ -130,6 +187,8 @@ class BallDetection:
     radius: int
     # 공으로 고른 덩어리의 넓이(픽셀²). min_area/max_area를 현장에서 맞출 때 참고한다 (22단계).
     area: float = 0.0
+    # 35단계: 어느 검출 색(프로필 키)으로 찾았는지
+    profile: str | None = None
 
 
 @dataclass
@@ -151,6 +210,8 @@ class DetectionCandidate:
     area_ratio: float | None = None
     # 공이 아니라고 본 이유: None(통과) / REJECT_SIZE / REJECT_SHAPE / REJECT_STATIC
     reject: str | None = None
+    # 35단계: 어느 검출 색(프로필 키)의 마스크에서 나온 덩어리인지
+    profile: str | None = None
 
 
 def blurred_hsv(frame: np.ndarray) -> np.ndarray:
@@ -192,12 +253,7 @@ def build_mask(frame: np.ndarray, hsv_lower, hsv_upper) -> np.ndarray:
     이 함수를 함께 사용한다. 그래야 튜닝 화면에서 흰색으로 보이는
     영역이 실제 검출에 쓰이는 마스크와 항상 똑같다.
     """
-    hsv = blurred_hsv(frame)
-    mask = hsv_in_range(hsv, hsv_lower, hsv_upper)
-    kernel = np.ones(MORPH_KERNEL_SIZE, np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    return mask
+    return mask_from_hsv(blurred_hsv(frame), hsv_lower, hsv_upper)
 
 
 class BallDetector:
@@ -206,12 +262,13 @@ class BallDetector:
     def __init__(self, settings: dict | None = None, ball: dict | None = None):
         loaded = settings if settings is not None else load_settings().get("detection", {})
         merged = {**DEFAULT_DETECTION_SETTINGS, **loaded}
-        # profiles도 일부 프로필만 커스텀됐을 수 있으니 기본값과 합쳐준다.
-        merged["profiles"] = {
-            **DEFAULT_DETECTION_SETTINGS["profiles"],
-            **merged.get("profiles", {}),
-        }
+        # profiles도 일부 프로필만 커스텀됐을 수 있으니 기본값과 합쳐준다 (35단계: 지운 프로필은 뺀다).
+        merged["profiles"] = profiles_from_settings(loaded)
+        if not merged["profiles"]:
+            merged["profiles"] = {"practice": DEFAULT_DETECTION_SETTINGS["profiles"]["practice"]}
         self._settings = merged
+        # 35단계: 공을 찾을 때 함께 쓰는 검출 색들 (예: 흰 공 + 빨강 + 분홍)
+        self.profile_keys = detect_profile_keys(loaded, merged["profiles"])
         # 25단계: mm 기준 공 크기 설정 (공 지름, 예상 면적 대비 비율 범위)
         self.ball = ball_settings(ball if ball is not None else load_settings().get("ball"))
         # debug_enabled가 True면 detect()할 때마다 덩어리 목록(last_candidates)을 남긴다.
@@ -224,6 +281,44 @@ class BallDetector:
         name = self._settings.get("active_profile", "practice")
         profiles = self._settings["profiles"]
         return profiles.get(name, DEFAULT_DETECTION_SETTINGS["profiles"]["practice"])
+
+    def _profiles_in_use(self) -> list[tuple[str, dict]]:
+        """35단계: 지금 함께 찾는 검출 색 [(키, 프로필), ...]."""
+        profiles = self._settings["profiles"]
+        return [(key, profiles[key]) for key in self.profile_keys if key in profiles]
+
+    def _area_scale_for(self, profile: dict) -> float:
+        """35단계: 이 색의 공 크기 보정 배율을 '기본 배율(ball.area_scale) 대비'로 돌려준다.
+
+        엔진이 넘기는 예상 면적에는 이미 기본 배율이 곱해져 있다. 색마다 빛 번짐이 달라서
+        (현장: 흰 공 x1.73, 주황 공 x3.0) 프로필에 area_scale이 있으면 그 값으로 바꿔 쓴다.
+        """
+        own = profile.get("area_scale")
+        base = self.ball.get("area_scale", 1.0)
+        if isinstance(own, bool) or not isinstance(own, (int, float)) or own <= 0:
+            return 1.0
+        if isinstance(base, bool) or not isinstance(base, (int, float)) or base <= 0:
+            base = 1.0
+        return float(own) / float(base)
+
+    def _evaluate_all(self, frame: np.ndarray, offset, expected_area, static_filter) -> list:
+        """35단계: 함께 쓰는 모든 검출 색으로 덩어리를 찾아 판정한 결과를 합친다 [(후보, 윤곽선), ...].
+
+        블러·HSV 변환은 한 번만 하고 색마다 마스크만 따로 만든다.
+        """
+        hsv = blurred_hsv(frame)
+        evaluated = []
+        for key, profile in self._profiles_in_use():
+            mask = mask_from_hsv(hsv, profile["hsv_lower"], profile["hsv_upper"])
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=offset)
+            scale = self._area_scale_for(profile)
+            expected = expected_area
+            if expected_area is not None and scale != 1.0:
+                expected = _scaled_expected(expected_area, scale)
+            for candidate, contour in self._evaluate_contours(contours, profile, expected, static_filter):
+                candidate.profile = key
+                evaluated.append((candidate, contour))
+        return evaluated
 
     def detect(
         self, frame: np.ndarray, roi=None, prefer=None, expected_area=None, static_filter=None
@@ -252,7 +347,6 @@ class BallDetector:
             return None
 
     def _detect(self, frame: np.ndarray, roi, prefer, expected_area, static_filter) -> BallDetection | None:
-        profile = self._active_profile()
         self.last_size_rejected = 0
         offset = (0, 0)
         if roi is not None:
@@ -262,11 +356,8 @@ class BallDetector:
                 return None  # 찾을 곳이 없음
             frame = frame[y : y + h, x : x + w]
             offset = (x, y)
-        mask = build_mask(frame, profile["hsv_lower"], profile["hsv_upper"])
-
-        # offset을 주면 윤곽선 좌표가 잘라낸 영역이 아니라 프레임 전체 기준으로 나온다.
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=offset)
-        evaluated = self._evaluate_contours(contours, profile, expected_area, static_filter)
+        # 35단계: 등록된 검출 색 모두로 찾는다. offset을 주면 윤곽선 좌표가 프레임 전체 기준으로 나온다.
+        evaluated = self._evaluate_all(frame, offset, expected_area, static_filter)
         # 크기 때문에 걸러진 후보 수 (모양은 공 같았는데 너무 크거나 작음 = 컵 등). 상태 요약 로그용
         self.last_size_rejected = sum(1 for c, _contour in evaluated if c.reject == REJECT_SIZE)
         if self.debug_enabled:
@@ -290,19 +381,18 @@ class BallDetector:
                 best_key, best = key, (candidate, contour)
         if best is None:
             return None
-        _candidate, contour = best
+        candidate, contour = best
         (cx, cy), radius = cv2.minEnclosingCircle(contour)
-        return BallDetection(x=int(cx), y=int(cy), radius=int(radius), area=float(cv2.contourArea(contour)))
+        return BallDetection(
+            x=int(cx), y=int(cy), radius=int(radius), area=float(cv2.contourArea(contour)), profile=candidate.profile
+        )
 
     def find_blobs(self, frame: np.ndarray, expected_area=None) -> list[DetectionCandidate]:
         """화면 전체에서 공 색 범위에 맞는 덩어리를 모두 돌려준다 (고정 물체 수집용, 25단계).
 
         고정 물체 제외(static_filter)는 하지 않는다. 각 덩어리에 크기·모양 판정 결과가 함께 들어 있다.
         """
-        profile = self._active_profile()
-        mask = build_mask(frame, profile["hsv_lower"], profile["hsv_upper"])
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        return [c for c, _contour in self._evaluate_contours(contours, profile, expected_area, None)]
+        return [c for c, _contour in self._evaluate_all(frame, (0, 0), expected_area, None)]
 
     def blob_around(self, frame: np.ndarray, center, half_size: float):
         """center 주변 정사각형(한 변 2 x half_size) 안에서, center를 품은(또는 가장 가까운) 공 색 덩어리를 찾는다.
@@ -310,7 +400,6 @@ class BallDetector:
         26단계(25단계 보완): 홀인 확인 중 '공이 컵 테두리에 붙어서 컵과 한 덩어리로 보이는지' 보려고 쓴다.
         반환: (면적 px², 윤곽선 점들 N x 2 배열, 프레임 좌표) 또는 None (덩어리 없음)
         """
-        profile = self._active_profile()
         height, width = frame.shape[:2]
         x0 = max(0, int(center[0] - half_size))
         y0 = max(0, int(center[1] - half_size))
@@ -318,7 +407,14 @@ class BallDetector:
         y1 = min(height, int(center[1] + half_size) + 1)
         if x1 - x0 < 2 or y1 - y0 < 2:
             return None
-        mask = build_mask(frame[y0:y1, x0:x1], profile["hsv_lower"], profile["hsv_upper"])
+        # 35단계: 등록된 검출 색들의 마스크를 합친다 (어느 색 공이든 컵에 붙은 덩어리로 보이게)
+        hsv = blurred_hsv(frame[y0:y1, x0:x1])
+        mask = None
+        for _key, profile in self._profiles_in_use():
+            one = mask_from_hsv(hsv, profile["hsv_lower"], profile["hsv_upper"])
+            mask = one if mask is None else cv2.bitwise_or(mask, one)
+        if mask is None:
+            return None
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x0, y0))
         best = None
         best_distance = float("inf")

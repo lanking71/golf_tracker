@@ -75,10 +75,19 @@ class AutoFlowUnitTests(unittest.TestCase):
         actions = [self.feed(TrackerState.READY, (1000 + i * 8, 500)) for i in range(40)]
         self.assertTrue(all(a is None for a in actions))
 
-    def test_one_missing_frame_restarts_settle(self):
+    def test_short_gap_keeps_settle_count(self):
+        # 33단계: 퍼터 헤드가 잠깐(0.25초 이하) 가려도 세던 것을 이어서 센다
+        for _ in range(15):
+            self.assertIsNone(self.feed(TrackerState.READY, (1000, 500)))  # 0.75초 (설정 1초)
+        self.assertIsNone(self.feed(TrackerState.READY, None))  # 한 프레임 못 찾음
+        actions = [self.feed(TrackerState.READY, (1000, 500)) for _ in range(5)]
+        self.assertTrue(any(a is not None and a.kind == ACTION_ARM for a in actions))
+
+    def test_long_gap_restarts_settle(self):
         for _ in range(15):
             self.assertIsNone(self.feed(TrackerState.READY, (1000, 500)))
-        self.assertIsNone(self.feed(TrackerState.READY, None))  # 손이 가려서 한 프레임 못 찾음
+        for _ in range(6):  # 0.3초 동안 안 보임 (공을 집어 감 등)
+            self.assertIsNone(self.feed(TrackerState.READY, None))
         for _ in range(15):
             self.assertIsNone(self.feed(TrackerState.READY, (1000, 500)))  # 처음부터 다시 셈 (0.75초)
 

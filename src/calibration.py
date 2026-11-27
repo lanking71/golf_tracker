@@ -257,6 +257,10 @@ class Calibration:
         self.undistort_k1: float | None = (
             float(k1) if isinstance(k1, (int, float)) and not isinstance(k1, bool) else None
         )
+        # 30단계: k1 말고 나머지 렌즈 조건(k2·매트에 맞춰 확대)을 적은 글자 (src/lens.py의 lens_signature).
+        # 예전 설정 파일에는 없으므로 빈 글자 = 'k2 없음, 매트 맞춤 없음'으로 본다.
+        lens = loaded.get("lens_signature", "")
+        self.lens_signature: str = lens if isinstance(lens, str) else ""
 
         self.matrix: np.ndarray | None = None
         matrix = loaded.get("perspective_matrix")
@@ -270,20 +274,25 @@ class Calibration:
         """네 모서리로 변환 행렬이 만들어져 있는지."""
         return self.matrix is not None
 
-    def stamp(self, frame_size: tuple[int, int] | None, undistort_k1: float) -> None:
-        """'이 모서리는 이 처리 조건(프레임 크기·k1)에서 찍었다'고 기록한다 (저장 전에 부른다)."""
+    def stamp(self, frame_size: tuple[int, int] | None, undistort_k1: float, lens_signature: str = "") -> None:
+        """'이 모서리는 이 처리 조건(프레임 크기·k1·나머지 렌즈 조건)에서 찍었다'고 기록한다 (저장 전에 부른다)."""
         self.frame_size = (int(frame_size[0]), int(frame_size[1])) if frame_size else None
         self.undistort_k1 = float(undistort_k1)
+        self.lens_signature = lens_signature or ""
 
-    def matches_processing(self, frame_size: tuple[int, int] | None, undistort_k1: float) -> bool:
+    def matches_processing(
+        self, frame_size: tuple[int, int] | None, undistort_k1: float, lens_signature: str = ""
+    ) -> bool:
         """저장된 처리 조건이 지금 조건과 같은지.
 
-        frame_size가 None이면(아직 첫 프레임을 못 받아 크기를 모르면) k1만 비교한다.
+        frame_size가 None이면(아직 첫 프레임을 못 받아 크기를 모르면) k1·렌즈 조건만 비교한다.
         저장된 값이 없으면(예전 설정 파일) 항상 False.
         """
         if self.undistort_k1 is None or self.frame_size is None:
             return False
         if abs(self.undistort_k1 - float(undistort_k1)) > 1e-9:
+            return False
+        if self.lens_signature != (lens_signature or ""):
             return False
         if frame_size is not None and tuple(frame_size) != self.frame_size:
             return False
@@ -474,5 +483,6 @@ class Calibration:
             # 이 모서리를 찍은 처리 조건 (22단계). 바뀌면 엔진이 캘리브레이션을 무효로 본다.
             "frame_size": list(self.frame_size) if self.frame_size is not None else None,
             "undistort_k1": self.undistort_k1,
+            "lens_signature": self.lens_signature,
         }
         save_settings(settings)

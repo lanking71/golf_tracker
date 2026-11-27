@@ -40,8 +40,12 @@ DEFAULT_AUTO_SETTINGS = {
     "enabled": True,  # 자동 흐름 켜기/끄기
     "start_zone": None,  # 저장된 시작 구역 중심 {"x_mm":.., "y_mm":..} (현장 파일에 저장)
     "start_zone_radius_mm": 300,  # 시작 구역 반경
+    # 34단계: 원 가장자리에 걸치게 놓은 공도 받아 준다 - 공 중심이 '반경 + 이 값(mm)' 안이면 시작 구역 안으로 본다
+    # (원을 지름 100~200mm로 작게 쓰면 원 밖 몇 mm에 놓인 공이 준비가 안 돼서 퍼팅이 빠졌다)
+    "start_zone_margin_mm": 50,
     "anywhere": False,  # True면 매트 위 어디든(홀컵 주변 제외) 공이 멈추면 시작점으로 본다
-    "settle_duration": 1.0,  # 공이 이 시간(초) 동안
+    # 33단계: 1.0 -> 0.5초. 연속으로 퍼팅할 때 공을 놓자마자 치면 준비가 안 돼서 퍼팅을 놓쳤다
+    "settle_duration": 0.5,  # 공이 이 시간(초) 동안
     "settle_tolerance_mm": 5,  # 이 거리 안에서 가만히 있어야 "놓였다"
     "min_putt_distance_mm": 100,  # 이보다 짧게 움직이고 멈추면 퍼팅이 아니라 '자리 고쳐 놓기'
     "readdress_timeout": 1.5,  # 움직이기 시작해서 이 시간(초) 안에 멈춰야 '자리 고쳐 놓기'
@@ -51,6 +55,9 @@ DEFAULT_AUTO_SETTINGS = {
 
 # 끝난 뒤 '공을 집어 갔다'고 보는 시간(초): 이만큼 연속으로 안 보이면 다시 놓을 수 있다
 RELEASE_GONE_S = 0.3
+# 33단계: '가만히 있음'을 세는 중 공이 이 시간(초) 이하로 잠깐 안 보이면(어드레스 때 퍼터 헤드가 가림)
+# 처음부터 다시 세지 않고 이어서 센다
+SETTLE_GAP_S = 0.25
 # 끝난 뒤 '공을 움직였다'고 보는 거리(mm): 멈춘 자리에서 이만큼 넘게 움직이면 다시 놓을 수 있다
 RELEASE_MOVE_MM = 20.0
 # anywhere 모드에서 홀컵 주변 이 거리(mm) 안은 시작점으로 보지 않는다 (컵에 들어간 공·컵 옆 공)
@@ -92,6 +99,9 @@ class AutoFlow:
         if isinstance(zone, dict) and zone.get("x_mm") is not None and zone.get("y_mm") is not None:
             self.start_zone = (float(zone["x_mm"]), float(zone["y_mm"]))
         self.zone_radius_mm = float(merged["start_zone_radius_mm"])
+        self.zone_margin_mm = float(merged["start_zone_margin_mm"])
+        # 34단계: 공이 가만히 놓였는데 시작 구역 밖이라 준비하지 않는 중인지 (화면 안내용)
+        self.near_miss = False
         self.anywhere = bool(merged["anywhere"])
         self.settle_duration = float(merged["settle_duration"])
         self.settle_tolerance_mm = float(merged["settle_tolerance_mm"])
@@ -106,6 +116,7 @@ class AutoFlow:
         # '가만히 있음' 판단: 기준 위치(mm)와 그 자리에 있기 시작한 시각
         self._settle_anchor: tuple[float, float] | None = None
         self._settle_since: float | None = None
+        self._settle_seen_at: float | None = None  # 기준 자리에서 공을 마지막으로 본 시각 (33단계)
         # 다시 놓기 대기 (끝난 뒤·버튼 조작 뒤): True면 공을 집거나 움직여야 다음 준비를 받는다
         self.hold = False
         self._hold_reference: tuple[float, float] | None = None
@@ -117,7 +128,7 @@ class AutoFlow:
     def in_zone(self, ball_mm, zone_mm, start_mm=None) -> bool:
         """공이 시작 구역(저장 구역 또는 앱이 정한 어드레스, 또는 지금 시작점) 반경 안인지."""
         for center in (zone_mm, start_mm):
-            if center is not None and _distance(ball_mm, center) <= self.zone_radius_mm:
+            if center is not None and _distance(ball_mm, center) <= self.zone_radius_mm + self.zone_margin_mm:
                 return True
         return False
 
@@ -140,17 +151,25 @@ class AutoFlow:
     def _update_settle(self, ball_mm, now: float) -> bool:
         """공이 settle_duration 동안 settle_tolerance_mm 안에 계속 있었는지.
 
-        같은 자리에서 '연속으로' 검출될 때만 센다. 한 프레임이라도 못 찾거나 기준에서 벗어나면 처음부터
-        다시 센다 (공을 놓는 손·발이 지나가며 잠깐 생긴 덩어리를 공으로 오해하지 않게).
+        같은 자리에서 검출될 때만 센다. 기준에서 벗어나면 처음부터 다시 센다 (공을 놓는 손·발이 지나가며
+        잠깐 생긴 덩어리를 공으로 오해하지 않게).
+        33단계: 예전에는 한 프레임만 못 찾아도 처음부터 다시 셌다. 어드레스할 때 퍼터 헤드가 공을 잠깐
+        가리면 준비가 계속 늦어져서, 연속 퍼팅 때 준비 전에 쳐 버리는 일이 있었다. 이제 SETTLE_GAP_S초 이하로
+        잠깐 안 보인 것은 이어서 센다.
         """
         if ball_mm is None:
+            if self._settle_seen_at is not None and now - self._settle_seen_at <= SETTLE_GAP_S:
+                return False  # 잠깐 가려짐: 세던 것을 유지한다
             self._settle_anchor = None
             self._settle_since = None
+            self._settle_seen_at = None
             return False
         if self._settle_anchor is None or _distance(ball_mm, self._settle_anchor) > self.settle_tolerance_mm:
             self._settle_anchor = ball_mm
             self._settle_since = now
+            self._settle_seen_at = now
             return False
+        self._settle_seen_at = now
         return now - self._settle_since >= self.settle_duration
 
     def hold_until_released(self, reference_mm) -> None:
@@ -160,6 +179,7 @@ class AutoFlow:
         self._gone_since = None
         self._settle_anchor = None
         self._settle_since = None
+        self._settle_seen_at = None
 
     def _update_release(self, ball_mm, now: float) -> None:
         """다시 놓기 대기 중: 공이 사라졌거나(집어 감) 멈춘 자리에서 움직였으면 대기를 푼다."""
@@ -215,6 +235,7 @@ class AutoFlow:
             return None
 
         if state in (TrackerState.READY, TrackerState.FINISHED):
+            self.near_miss = False
             if self.hold:
                 self._update_release(ball_mm, now)
                 if self.hold:
@@ -223,9 +244,11 @@ class AutoFlow:
             if not settled:
                 return None
             if not self.eligible(ball_mm, zone_mm, start_mm if has_start else None, inside_mat, holes_mm):
+                self.near_miss = True  # 가만히 놓였지만 시작 구역 밖
                 return None
             self._settle_anchor = None
             self._settle_since = None
+            self._settle_seen_at = None
             return AutoAction(
                 ACTION_ARM,
                 position_px=ball_px,
@@ -262,6 +285,7 @@ class AutoFlow:
                 else None
             ),
             "start_zone_radius_mm": self.zone_radius_mm,
+            "start_zone_margin_mm": self.zone_margin_mm,
             "anywhere": self.anywhere,
             "settle_duration": self.settle_duration,
             "settle_tolerance_mm": self.settle_tolerance_mm,

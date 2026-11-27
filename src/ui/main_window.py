@@ -105,6 +105,8 @@ from src.detector import (
     auto_color_range,
     sample_ball_pixels,
     DEFAULT_DETECTION_SETTINGS,
+    MAX_BALL_AREA_SCALE,
+    MIN_BALL_AREA_SCALE,
     BallDetection,
     build_mask,
 )
@@ -245,6 +247,22 @@ DEBUG_SHAPE_REJECTED_COLOR_BGR = (203, 102, 255)
 DEBUG_STATIC_REJECTED_COLOR_BGR = (255, 200, 120)
 # 25단계: 고정 물체(컵·티)를 그리는 파란 원 (디버그 표시를 켰을 때)
 STATIC_OBJECT_COLOR_BGR = (255, 80, 0)
+# 32단계: 색 잡기에서 클릭한 공이 예상 크기의 이 범위 밖이면 공 크기 보정 배율을 고친다
+BALL_SIZE_OK_RANGE = (0.85, 1.15)
+BALL_SIZE_FIX_MIN_CIRCULARITY = 0.7
+# 31단계: 홀컵 지정 모드 / 시작 구역 끌기
+HOLE_EDIT_BUTTON_TEXT = "홀컵 지정"
+HOLE_EDIT_ACTIVE_TEXT = "홀컵 지정 끝내기"
+HOLE_EDIT_GUIDE_TEXT = (
+    "홀컵 지정: 컵 가운데를 클릭 = 추가 · 홀컵을 끌기 = 옮기기 · 홀컵 위에서 오른쪽 클릭 = 지우기 "
+    "(끝나면 '홀컵 지정 끝내기')"
+)
+# 33단계: 시작 구역 원을 잡을 수 있는 최소 거리(mm). 원이 작아도 마우스로 잡기 쉽게
+ZONE_GRAB_MIN_RADIUS_MM = 150
+# 클릭한 곳에서 이 거리(mm) 안에 있는 홀컵을 '잡는다' (컵 지름 108mm보다 조금 넓게)
+HOLE_GRAB_RADIUS_MM = 90
+# 끌고 있는 홀컵·시작 구역 표시 색 (빨강)
+EDIT_DRAG_COLOR_BGR = (0, 0, 255)
 # 고정 물체 수집 중 안내 문구
 STATIC_SCAN_GUIDE_TEXT = (
     "고정 물체(컵·티)를 찾는 중입니다 (약 3초) - 공과 손을 움직이지 마세요. "
@@ -381,6 +399,10 @@ class MainWindow(QMainWindow):
         self.magnifier.hide()
         # 마우스가 가리키는 프레임 좌표 / 드래그로 옮기는 중인 점 (번호, 위치)
         self._hover_point: tuple[int, int] | None = None
+        # 31단계: 홀컵 지정 모드, 끄는 중인 홀컵 {"index": 순번, "mm": 지금 위치}, 끄는 중인 시작 구역 중심(mm)
+        self._hole_edit = False
+        self._hole_drag: dict | None = None
+        self._zone_drag_mm: tuple[float, float] | None = None
         self._drag_index: int | None = None
         self._drag_point: tuple[int, int] | None = None
         # 마지막으로 화면에 그린 프레임 (돋보기가 이걸 확대한다)
@@ -388,6 +410,8 @@ class MainWindow(QMainWindow):
         # 24단계: 색 추출 모드 (검출 설정 창의 "화면에서 공 클릭해 색 잡기")
         self._pick_mode = False
         self._pick_add = False  # True면 '추가 샘플' (이전 샘플과 합침)
+        # 35단계: 색 잡기에서 잰 이 색의 공 크기 보정 (프로필을 '저장'할 때 함께 저장)
+        self._pending_area_scale: float | None = None
         self._color_samples: list = []
 
         # 전체 창에 QSS 스타일 적용
@@ -580,6 +604,11 @@ class MainWindow(QMainWindow):
         self.static_scan_button.clicked.connect(self._rescan_static_objects)
         layout.addWidget(self.static_scan_button)
 
+        # 31단계: 홀컵을 마우스로 직접 지정 (누르면 지정 모드, 다시 누르면 끝)
+        self.hole_edit_button = QPushButton(HOLE_EDIT_BUTTON_TEXT)
+        self.hole_edit_button.clicked.connect(self._toggle_hole_edit)
+        layout.addWidget(self.hole_edit_button)
+
         # 27단계: 요약 통계는 오른쪽 버튼 열 아래에 둔다 (예전에는 아래 궤적 창 옆).
         # 캔버스에 직접 그리지 않고 별도 Qt 라벨로 둬서 창 크기와 무관하게 글씨가 항상 선명하다.
         layout.addSpacing(8)
@@ -637,7 +666,11 @@ class MainWindow(QMainWindow):
             return
         if self._sim_try_grab(x, y):
             return  # 28단계: 가상 공을 잡았다 (끌었다 놓으면 친다)
+        if self._hole_edit:
+            self._hole_edit_press(x, y)  # 31단계: 홀컵 추가 또는 잡기
+            return
         if self.tracker.state != TrackerState.CALIBRATING:
+            self._zone_try_grab(x, y)  # 31단계: 시작 구역 원 안을 누르면 끌어서 옮긴다
             return
         if len(self.calibration.corners) == 4:
             scale = self.camera_label.display_scale() or 1.0
@@ -656,6 +689,15 @@ class MainWindow(QMainWindow):
             if mouse_mm is not None:
                 self._sim_aim["mouse"] = mouse_mm
             return
+        if self._hole_drag is not None or self._zone_drag_mm is not None:
+            mm = self._view_point_to_mm(x, y)
+            if mm is not None:
+                if self._hole_drag is not None:
+                    self._hole_drag["mm"] = mm
+                    self._hole_drag["moved"] = True
+                else:
+                    self._zone_drag_mm = mm
+            return
         if self._drag_index is not None:
             self._drag_point = (x, y)
 
@@ -663,6 +705,17 @@ class MainWindow(QMainWindow):
         """잡은 점을 놓음: 엔진이 새 위치를 검사하고, 괜찮으면 행렬을 다시 계산해 저장한다."""
         if self._sim_aim is not None:
             self._sim_release(x, y)
+            return
+        if self._hole_drag is not None:
+            drag, self._hole_drag = self._hole_drag, None
+            if drag["moved"]:
+                self.engine.move_manual_hole(drag["index"], *drag["mm"])
+                self._show_temporary_status(f"홀컵을 옮겼습니다 ({drag['mm'][0]:.0f}, {drag['mm'][1]:.0f})mm")
+            return
+        if self._zone_drag_mm is not None:
+            zone, self._zone_drag_mm = self._zone_drag_mm, None
+            self.engine.set_start_zone(zone)
+            self._show_temporary_status(f"시작 구역을 옮겼습니다 ({zone[0]:.0f}, {zone[1]:.0f})mm")
             return
         if self._drag_index is None:
             return
@@ -682,6 +735,9 @@ class MainWindow(QMainWindow):
         if self._pick_mode:
             self._cancel_color_pick()
             return
+        if self._hole_edit:
+            self._hole_edit_remove_at_hover()  # 31단계: 홀컵 위에서 오른쪽 클릭 = 지우기
+            return
         self._drag_index = None
         self._drag_point = None
         if self.engine.undo_last_corner():
@@ -694,6 +750,123 @@ class MainWindow(QMainWindow):
     def _on_camera_left(self) -> None:
         self._hover_point = None
         self.magnifier.hide()
+
+    # ------------------------------------------------------------------
+    # 31단계: 홀컵 지정 모드 · 시작 구역 끌어서 옮기기
+    # ------------------------------------------------------------------
+    def _toggle_hole_edit(self) -> None:
+        """'홀컵 지정' 버튼: 지정 모드를 켜고 끈다. 캘리브레이션이 있어야 한다 (클릭한 곳을 mm로 바꾸므로)."""
+        if not self._hole_edit and not self.calibration.is_calibrated():
+            self._show_temporary_status("캘리브레이션을 먼저 해 주세요 (홀컵 위치는 매트 mm로 저장합니다)")
+            return
+        self._hole_edit = not self._hole_edit
+        self._hole_drag = None
+        self.hole_edit_button.setText(HOLE_EDIT_ACTIVE_TEXT if self._hole_edit else HOLE_EDIT_BUTTON_TEXT)
+        self.hole_edit_button.setObjectName("primary" if self._hole_edit else "")
+        # objectName을 바꾼 뒤에는 스타일을 다시 입혀야 색이 바뀐다
+        self.hole_edit_button.style().unpolish(self.hole_edit_button)
+        self.hole_edit_button.style().polish(self.hole_edit_button)
+        if not self._hole_edit:
+            count = len(self.engine.hole_positions_mm())
+            self._show_temporary_status(f"홀컵 {count}개 저장됨")
+        self._update_calibration_guide()
+
+    def _hole_edit_press(self, x: int, y: int) -> None:
+        """홀컵 지정 모드에서 왼쪽 클릭: 홀컵 근처면 잡고(끌어서 옮기기), 빈 곳이면 홀컵을 추가한다."""
+        mm = self._view_point_to_mm(x, y)
+        if mm is None:
+            return
+        index = self.engine.nearest_manual_hole(mm[0], mm[1], HOLE_GRAB_RADIUS_MM)
+        if index is not None:
+            self._hole_drag = {"index": index, "mm": mm, "moved": False}
+            return
+        if not self._mm_inside_mat(mm):
+            self._show_temporary_status("매트 안을 클릭하세요")
+            return
+        self.engine.add_manual_hole(*mm)
+        self._show_temporary_status(f"홀컵 추가 ({mm[0]:.0f}, {mm[1]:.0f})mm - 지금 {len(self.engine.hole_positions_mm())}개")
+
+    def _hole_edit_remove_at_hover(self) -> None:
+        """오른쪽 클릭한 자리(마우스 위치)의 홀컵을 지운다."""
+        self._hole_drag = None
+        if self._hover_point is None:
+            return
+        mm = self._view_point_to_mm(*self._hover_point)
+        if mm is None:
+            return
+        index = self.engine.nearest_manual_hole(mm[0], mm[1], HOLE_GRAB_RADIUS_MM)
+        if index is None:
+            self._show_temporary_status("지울 홀컵 위에서 오른쪽 클릭하세요")
+            return
+        self.engine.remove_manual_hole(index)
+        self._show_temporary_status(f"홀컵을 지웠습니다 - 지금 {len(self.engine.hole_positions_mm())}개")
+
+    def _mm_inside_mat(self, mm) -> bool:
+        calibration = self.calibration
+        return 0 <= mm[0] <= calibration.mat_width_mm and 0 <= mm[1] <= calibration.mat_height_mm
+
+    def _zone_try_grab(self, x: int, y: int) -> bool:
+        """시작 구역 원 안을 눌렀으면 끌기를 시작한다 (놓으면 그 자리로 옮겨 저장). 시작했으면 True.
+
+        자동 흐름이 켜져 있을 때만 된다. 공을 치는 중(추적 대기·추적 중)에는 구역을 옮기면 판정이 꼬이므로 막는다.
+        시작 구역이 아직 없으면(처음, 또는 '시작 구역 지우기' 뒤) 매트 위 아무 곳이나 누른 자리에 새로 만들고
+        그대로 끌어서 옮길 수 있다 (놓으면 저장).
+        """
+        if not self.engine.auto.enabled:
+            return False
+        mm = self._view_point_to_mm(x, y)
+        if mm is None:
+            return False
+        zone = self.engine.auto.start_zone
+        if zone is None:
+            if not self._mm_inside_mat(mm):
+                return False
+            zone = mm  # 처음: 누른 자리에 새로 만든다
+        elif ((mm[0] - zone[0]) ** 2 + (mm[1] - zone[1]) ** 2) ** 0.5 > max(
+            self.engine.auto.zone_radius_mm, ZONE_GRAB_MIN_RADIUS_MM
+        ):
+            return False  # 33단계: 원이 작아도(지름 100mm) 잡기 쉽게 최소 150mm 안이면 잡는다
+        if self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING):
+            self._show_temporary_status("퍼팅 준비·추적 중에는 시작 구역을 옮길 수 없습니다")
+            return False
+        self._zone_drag_mm = zone
+        return True
+
+    def _mm_to_frame(self, mm):
+        """매트 mm -> 처리 프레임 좌표(정수). 계산이 안 되면 None."""
+        point = self.calibration.real_to_pixel(*mm)
+        return None if point is None else (int(round(point[0])), int(round(point[1])))
+
+    def _draw_hole_markers(self, frame, to_draw, radius_of) -> None:
+        """홀컵(H1, H2...)과 끄는 중인 홀컵을 그린다.
+
+        to_draw(mm) -> 그림 좌표, radius_of(mm 점, mm 길이) -> 그림 길이(px).
+        카메라 보기와 전체 보기가 같이 쓴다. 홀컵 지정 모드에서는 지정한 위치를 바로 그린다.
+        """
+        calibration = self.calibration
+        cup_mm = float(self.engine.hole_settings.get("cup_radius_mm", 54))
+        for hole in self.engine.static_objects.holes():
+            center_mm = (hole.x_mm, hole.y_mm) if hole.x_mm is not None else calibration.pixel_to_real(hole.x, hole.y)
+            if center_mm is None:
+                continue
+            if self._hole_drag is not None and hole.manual and self._hole_drag["moved"]:
+                drag_mm = self.engine.hole_positions_mm()[self._hole_drag["index"]]
+                if abs(drag_mm[0] - center_mm[0]) < 0.5 and abs(drag_mm[1] - center_mm[1]) < 0.5:
+                    continue  # 끄는 중인 홀컵은 원래 자리에 그리지 않는다
+            center = to_draw(center_mm)
+            if center is None:
+                continue
+            radius = max(3, radius_of(center_mm, cup_mm if hole.manual else None, hole))
+            cv2.circle(frame, center, radius, STATIC_OBJECT_COLOR_BGR, 2, cv2.LINE_AA)
+            cv2.putText(
+                frame, f"H{hole.hole}", (center[0] - 12, center[1] - radius - 6),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, STATIC_OBJECT_COLOR_BGR, 2, cv2.LINE_AA,
+            )
+        if self._hole_drag is not None and self._hole_drag["moved"]:
+            center = to_draw(self._hole_drag["mm"])
+            if center is not None:
+                radius = max(3, radius_of(self._hole_drag["mm"], cup_mm, None))
+                cv2.circle(frame, center, radius, EDIT_DRAG_COLOR_BGR, 2, cv2.LINE_AA)
 
     # ------------------------------------------------------------------
     # 28단계: 시뮬레이터 - 마우스로 가상 공 치기, 모드 전환
@@ -842,6 +1015,13 @@ class MainWindow(QMainWindow):
             # 색 추출 모드 안내가 캘리브레이션 안내보다 먼저다
             if self.guide_label.text() != COLOR_PICK_GUIDE_TEXT:
                 self.guide_label.setText(COLOR_PICK_GUIDE_TEXT)
+            if self.guide_label.isHidden():
+                self.guide_label.show()
+            return
+        if self._hole_edit and not calibrating:
+            # 31단계: 홀컵 지정 모드 안내
+            if self.guide_label.text() != HOLE_EDIT_GUIDE_TEXT:
+                self.guide_label.setText(HOLE_EDIT_GUIDE_TEXT)
             if self.guide_label.isHidden():
                 self.guide_label.show()
             return
@@ -1023,23 +1203,20 @@ class MainWindow(QMainWindow):
 
     def _open_tuning_dialog(self) -> None:
         """'설정 > 검출 설정...' 메뉴를 눌렀을 때 HSV 튜닝 창을 연다."""
-        detection_settings = load_settings().get("detection", {})
-        profiles = {
-            **DEFAULT_DETECTION_SETTINGS["profiles"],
-            **detection_settings.get("profiles", {}),
-        }
-        active_profile = detection_settings.get(
-            "active_profile", DEFAULT_DETECTION_SETTINGS["active_profile"]
-        )
+        # 35단계: 지운 프로필은 빼고, 공 인식에 함께 쓰는 색 목록도 함께 넘긴다
+        active_profile, profiles = self.engine.profiles()
+        detect_keys = self.engine.detect_profiles()
 
         if self.tuning_dialog is None:
-            self.tuning_dialog = TuningDialog(profiles, active_profile, self)
+            self.tuning_dialog = TuningDialog(profiles, active_profile, self, detect_keys)
             self.tuning_dialog.values_changed.connect(self._on_tuning_values_changed)
             self.tuning_dialog.saved.connect(self._on_tuning_profile_saved)
             self.tuning_dialog.finished.connect(self._on_tuning_dialog_closed)
             self.tuning_dialog.pick_requested.connect(self._start_color_pick)
+            self.tuning_dialog.detect_toggled.connect(self._on_detect_toggled)
+            self.tuning_dialog.delete_requested.connect(self._on_profile_delete_requested)
         else:
-            self.tuning_dialog.refresh_profiles(profiles, active_profile)
+            self.tuning_dialog.refresh_profiles(profiles, active_profile, detect_keys)
 
         self.tuning_dialog.show()
         self.tuning_dialog.raise_()
@@ -1098,10 +1275,14 @@ class MainWindow(QMainWindow):
             self._color_samples = []
         self._color_samples.append(sample)
         corners = self.calibration.corners if len(self.calibration.corners) == 4 else None
-        # 25단계: 캘리브레이션이 있으면 그 위치의 공 예상 면적과 비교해서 차이가 크면 경고한다
+        # 25단계: 캘리브레이션이 있으면 그 위치의 공 예상 면적과 비교한다
+        # (32단계: 공 크기 보정 배율까지 곱한 '지금 쓰는' 예상 면적과 비교한다)
         expected = None
         if self.calibration.is_calibrated():
-            expected = self.calibration.expected_ball_area_px((x, y), self.engine.ball["diameter_mm"])
+            expected = self.engine._expected_ball_area(x, y)
+            if expected:
+                # 35단계: 지금 고친 색(프로필)에 자기 공 크기 보정이 있으면 그 값 기준으로 비교한다
+                expected *= self._profile_scale_ratio(self._editing_profile())
         result = auto_color_range(frame, self._color_samples, corners, expected)
         if result is not None:
             logger.info(
@@ -1126,20 +1307,127 @@ class MainWindow(QMainWindow):
                     result.area_ratio,
                     " - " + result.area_warning if result.area_warning else "",
                 )
+            self._adjust_ball_size(result)
         self.tuning_dialog.apply_color_result(result, len(self._color_samples))
+
+    def _adjust_ball_size(self, result) -> None:
+        """32단계: 클릭한 공이 예상 크기와 많이 다르면 공 크기 보정 배율을 실제 크기에 맞춘다.
+
+        흰 공은 빛이 번져서 계산(42.67mm)보다 크게 잡힐 수 있고, 그러면 '크기가 안 맞다'며 공을 모두
+        걸러 버린다(현장: x1.7). 공이 둥글게 잘 잡혔을 때만(원형도 0.7 이상) 고친다.
+
+        35단계: 예전에는 하나뿐인 배율(ball.area_scale)을 바꿔서, 다른 색 공을 찍으면 흰 공 인식이 깨졌다
+        (현장: 주황 공 x3.00, 분홍 공 하이라이트 x0.52 → 흰 공이 '너무 큼'으로 걸러짐).
+        이제는 지금 고치는 색(프로필)의 배율로 기억해 두었다가, 그 프로필을 '저장'할 때 함께 저장한다.
+        """
+        ratio = result.area_ratio
+        self._pending_area_scale = None
+        if ratio is None or not result.ball_found or result.ball_circularity < BALL_SIZE_FIX_MIN_CIRCULARITY:
+            return
+        if BALL_SIZE_OK_RANGE[0] <= ratio <= BALL_SIZE_OK_RANGE[1]:
+            return  # 이미 잘 맞는다
+        base = float(self.engine.ball.get("area_scale", 1.0) or 1.0)
+        old = base * self._profile_scale_ratio(self._editing_profile())
+        new = min(MAX_BALL_AREA_SCALE, max(MIN_BALL_AREA_SCALE, old * ratio))
+        self._pending_area_scale = round(new, 3)
+        self._show_temporary_status(
+            f"공 크기 보정: 이 색의 공이 계산보다 x{ratio:.2f} - 배율 x{old:.2f} → x{new:.2f} ('저장'하면 적용)"
+        )
+
+    def _editing_profile(self) -> dict | None:
+        """35단계: 검출 설정 창에서 지금 고치고 있는 프로필 (새 이름을 입력 중이면 None)."""
+        if self.tuning_dialog is None:
+            return None
+        key = self.tuning_dialog.current_key()
+        if key is None:
+            return None
+        _active, profiles = self.engine.profiles()
+        return profiles.get(key)
+
+    def _profile_scale_ratio(self, profile: dict | None) -> float:
+        """35단계: 이 프로필의 공 크기 보정 / 기본 보정 (프로필에 없으면 1.0)."""
+        base = float(self.engine.ball.get("area_scale", 1.0) or 1.0)
+        own = (profile or {}).get("area_scale")
+        if isinstance(own, bool) or not isinstance(own, (int, float)) or own <= 0 or base <= 0:
+            return 1.0
+        return float(own) / base
 
     def _on_tuning_profile_saved(self, key: str, profile: dict) -> None:
         """'저장'을 누르면 config/settings.json에 반영하고 검출기를 새로 만든다."""
         settings = load_settings()
         detection_settings = settings.setdefault("detection", {})
         profiles = detection_settings.setdefault("profiles", {})
-        profiles[key] = profile
+        merged = {**profiles.get(key, {}), **profile}
+        if self._pending_area_scale is not None:
+            # 35단계: 색 잡기에서 잰 공 크기 보정을 이 색(프로필)에 저장한다
+            merged["area_scale"] = self._pending_area_scale
+            self._pending_area_scale = None
+        profiles[key] = merged
         detection_settings["active_profile"] = key
+        # 35단계: 지웠던 이름으로 다시 저장하면 '지운 목록'에서 뺀다
+        detection_settings["deleted_profiles"] = [k for k in detection_settings.get("deleted_profiles") or [] if k != key]
         save_settings(settings)
 
-        # 저장한 설정을 바로 검출에 쓰도록 엔진이 검출기를 새로 불러온다.
-        # (상단 상태 배지는 Tracker 상태 전용이라 여기서는 건드리지 않는다)
-        self.engine.reload_detector()
+        # 35단계: 저장한 색은 바로 공 인식에 쓴다 (등록된 색이면 자동으로 인식)
+        keys = self.engine.detect_profiles()
+        if key not in keys:
+            keys.append(key)
+        used = self.engine.set_detect_profiles(keys)  # 저장 + 검출기 다시 만들기
+        if self.tuning_dialog is not None:
+            self.tuning_dialog.set_detect_keys(used)
+
+    def _on_detect_toggled(self, key: str, checked: bool) -> None:
+        """35단계: 검출 설정 창의 '이 색으로 공 인식하기' 체크박스."""
+        keys = self.engine.detect_profiles()
+        if checked and key not in keys:
+            keys.append(key)
+        elif not checked:
+            keys = [k for k in keys if k != key]
+        used = self.engine.set_detect_profiles(keys)
+        if self.tuning_dialog is not None:
+            self.tuning_dialog.set_detect_keys(used)
+        _active, profiles = self.engine.profiles()
+        names = ", ".join(profiles[k].get("name", k) for k in used)
+        self._show_temporary_status(f"공 인식 색: {names}")
+
+    def _on_profile_delete_requested(self, key: str) -> None:
+        """35단계: 검출 설정 창의 '삭제' 버튼."""
+        result = self.engine.delete_profile(key)
+        if result == "last_profile":
+            self._show_temporary_status("프로필은 최소 1개가 있어야 합니다")
+            return
+        if result != "OK":
+            return
+        active, profiles = self.engine.profiles()
+        if self.tuning_dialog is not None:
+            self.tuning_dialog.refresh_profiles(profiles, active, self.engine.detect_profiles())
+        if self.settings_dialog is not None:
+            self.settings_dialog.reload_from_settings()
+        self._show_temporary_status("검출 색을 삭제했습니다")
+
+    def _on_lens_autofit(self) -> None:
+        """30단계: 설정창의 '왜곡 자동 맞추기' 버튼. 엔진이 값을 찾고(약 1~2초), 결과를 설정창에 보여준다.
+
+        계산하는 동안 화면이 잠깐 멈추므로 마우스 커서를 '기다림'으로 바꿔 둔다.
+        """
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            result = self.engine.auto_fit_lens()
+        finally:
+            QApplication.restoreOverrideCursor()
+        calibration = self.engine.calibration
+        self.settings_dialog.show_autofit_result(result, calibration.mat_width_mm, calibration.mat_height_mm)
+
+    def _on_rotation_requested(self, degrees: int) -> None:
+        """31단계: 설정창의 '화면 180도 회전'. 엔진이 회전을 바꾸고 mm 위치(시작 구역·홀컵)도 함께 옮겨 저장한다."""
+        if self.engine.set_rotation(degrees):
+            # 매트 맞춤 모서리도 함께 바뀌었으므로 설정창 값을 다시 읽는다
+            self.settings_dialog.reload_from_settings()
+            if self.calibration.is_calibrated():
+                self._show_temporary_status(f"화면 회전 {degrees}도 - 캘리브레이션·시작 구역·홀컵도 함께 돌렸습니다")
+            else:
+                self._show_temporary_status(f"화면 회전 {degrees}도 - 캘리브레이션을 다시 해 주세요")
+            self._after_calibration_edit()
 
     def _open_settings_dialog(self) -> None:
         """'설정 > 프로필/매트 설정...' 메뉴를 눌렀을 때 설정 창을 연다."""
@@ -1149,15 +1437,19 @@ class MainWindow(QMainWindow):
             self.settings_dialog.protocol_settings_changed.connect(
                 self._on_protocol_settings_changed
             )
-            # 렌즈 왜곡 보정 슬라이더: 엔진의 전처리 값을 바로 바꿔 카메라 영상에 반영 (미리보기)
+            # 렌즈 왜곡 보정(k1·k2·매트에 맞춰 확대): 엔진의 전처리 값을 바로 바꿔 카메라 영상에 반영 (미리보기)
             # preview=True: 슬라이더를 움직이는 동안은 '처리 조건 바뀜' 로그를 쌓지 않는다
-            self.settings_dialog.lens_k1_preview.connect(
-                lambda k1: self.engine.set_undistort_k1(k1, preview=True)
-            )
-            self.settings_dialog.lens_k1_preview_finished.connect(self.engine.end_k1_preview)
+            self.settings_dialog.lens_preview.connect(lambda lens: self.engine.set_lens(**lens, preview=True))
+            self.settings_dialog.lens_preview_finished.connect(self.engine.end_k1_preview)
+            # 30단계: 왜곡 자동 맞추기
+            self.settings_dialog.lens_autofit_requested.connect(self._on_lens_autofit)
+            # 31단계: 화면 180도 회전
+            self.settings_dialog.rotation_requested.connect(self._on_rotation_requested)
             self.settings_dialog.grid_toggled.connect(self._on_grid_toggled)
             self.settings_dialog.detection_debug_toggled.connect(self.engine.set_detection_debug)
             self.settings_dialog.auto_toggled.connect(self._on_auto_toggled)
+            # 33단계: 시작 구역 지름
+            self.settings_dialog.zone_size_changed.connect(lambda diameter: self.engine.set_zone_radius(diameter / 2))
             self.settings_dialog.trajectory_toggled.connect(self._on_trajectory_toggled)
         else:
             # 그 사이 다른 곳(HSV 튜닝 등)에서 바뀐 내용도 반영되도록 다시 불러온다.
@@ -1167,6 +1459,9 @@ class MainWindow(QMainWindow):
         self.settings_dialog.auto_checkbox.blockSignals(True)
         self.settings_dialog.auto_checkbox.setChecked(self.engine.auto.enabled)
         self.settings_dialog.auto_checkbox.blockSignals(False)
+        self.settings_dialog.zone_size_input.blockSignals(True)
+        self.settings_dialog.zone_size_input.setValue(int(round(self.engine.auto.zone_radius_mm * 2)))
+        self.settings_dialog.zone_size_input.blockSignals(False)
         self.settings_dialog.trajectory_checkbox.blockSignals(True)
         self.settings_dialog.trajectory_checkbox.setChecked(self._show_trajectory)
         self.settings_dialog.trajectory_checkbox.blockSignals(False)
@@ -1277,6 +1572,16 @@ class MainWindow(QMainWindow):
             if self.engine.auto.enabled:
                 # 26단계: 자동 모드면 시작 구역을 얇은 원으로 항상 그린다
                 self._draw_start_zone(frame)
+            if self.tracker.state != TrackerState.CALIBRATING:
+                # 31단계: 홀컵(H1~)은 디버그 표시가 아니어도 항상 그린다 (직접 지정한 홀컵 확인용)
+                def frame_radius(center_mm, radius_mm, hole):
+                    if radius_mm is None:
+                        return int(round(hole.radius))
+                    point = self.calibration.real_to_pixel(*center_mm)
+                    length = self.calibration.mm_radius_to_px(point, radius_mm) if point is not None else None
+                    return int(round(length or 0))
+
+                self._draw_hole_markers(frame, self._mm_to_frame, frame_radius)
 
         if self._show_trajectory and self.tracker.state != TrackerState.CALIBRATING:
             # 27단계: 궤적을 카메라 화면 위에 픽셀 좌표 그대로 그린다. 시작점은 아래 _draw_start_point가 그린다.
@@ -1286,7 +1591,7 @@ class MainWindow(QMainWindow):
         if result.candidates is not None:
             # 디버그 표시를 켰을 때만: 이번 프레임의 검색 영역(24단계)과 덩어리 정보,
             # 고정 물체(25단계, 파란 원)
-            self._draw_static_objects(frame, self.engine.static_objects.objects)
+            self._draw_static_objects(frame, [obj for obj in self.engine.static_objects.objects if obj.hole is None])
             self._draw_search_area(frame, result.search_plan)
             self._draw_debug_candidates(frame, result.candidates)
         if result.detection is not None:
@@ -1322,29 +1627,25 @@ class MainWindow(QMainWindow):
         to_view = self._mat_view.mm_to_view
 
         if self.engine.auto.enabled:
-            zone_mm = self.engine.auto_zone_mm()
+            zone_mm = self._zone_drag_mm or self.engine.auto_zone_mm()
             if zone_mm is not None:
                 cv2.circle(
                     view,
                     to_view(zone_mm),
                     self._mat_view.mm_length_to_view(self.engine.auto.zone_radius_mm),
-                    START_POINT_COLOR_BGR,
-                    1,
+                    EDIT_DRAG_COLOR_BGR if self._zone_drag_mm is not None else START_POINT_COLOR_BGR,
+                    2 if self._zone_drag_mm is not None else 1,
                     cv2.LINE_AA,
                 )
 
-        for hole in self.engine.static_objects.holes():
-            center_mm = calibration.pixel_to_real(hole.x, hole.y)
-            px_per_mm = (calibration.mm_radius_to_px((hole.x, hole.y), 100.0) or 0) / 100.0
-            if center_mm is None or px_per_mm <= 0:
-                continue
-            center = to_view(center_mm)
-            radius = self._mat_view.mm_length_to_view(hole.radius / px_per_mm)
-            cv2.circle(view, center, radius, STATIC_OBJECT_COLOR_BGR, 2, cv2.LINE_AA)
-            cv2.putText(
-                view, f"H{hole.hole}", (center[0] - 12, center[1] - radius - 6),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, STATIC_OBJECT_COLOR_BGR, 2, cv2.LINE_AA,
-            )
+        def view_radius(center_mm, radius_mm, hole):
+            if radius_mm is None:
+                # 자동으로 찾은 홀컵: px 반경을 mm로 바꿔서 그린다
+                px_per_mm = (calibration.mm_radius_to_px((hole.x, hole.y), 100.0) or 0) / 100.0
+                radius_mm = hole.radius / px_per_mm if px_per_mm > 0 else 0
+            return self._mat_view.mm_length_to_view(radius_mm)
+
+        self._draw_hole_markers(view, to_view, view_radius)
 
         if self._show_trajectory:
             def pixel_to_view(point):
@@ -1528,8 +1829,9 @@ class MainWindow(QMainWindow):
             cv2.line(frame, (0, y), (width - 1, y), GRID_COLOR_BGR, GRID_THICKNESS)
 
     def _draw_start_zone(self, frame) -> None:
-        """시작 구역(저장된 구역 또는 앱의 어드레스)을 얇은 골드 원으로 그린다."""
-        zone_mm = self.engine.auto_zone_mm()
+        """시작 구역(저장된 구역 또는 앱의 어드레스)을 얇은 골드 원으로 그린다. 끄는 중이면 빨간 원으로 그 자리에."""
+        dragging = self._zone_drag_mm is not None
+        zone_mm = self._zone_drag_mm or self.engine.auto_zone_mm()
         if zone_mm is None:
             return
         center = self.calibration.real_to_pixel(*zone_mm)
@@ -1538,7 +1840,8 @@ class MainWindow(QMainWindow):
         radius = self.calibration.mm_radius_to_px(center, self.engine.auto.zone_radius_mm)
         if not radius:
             return
-        cv2.circle(frame, (int(round(center[0])), int(round(center[1]))), int(round(radius)), START_POINT_COLOR_BGR, 1, cv2.LINE_AA)
+        color = EDIT_DRAG_COLOR_BGR if dragging else START_POINT_COLOR_BGR
+        cv2.circle(frame, (int(round(center[0])), int(round(center[1]))), int(round(radius)), color, 2 if dragging else 1, cv2.LINE_AA)
 
     def _on_auto_toggled(self, enabled: bool) -> None:
         """설정창의 '자동 흐름' 체크박스: 엔진에 바로 적용하고 저장한다."""

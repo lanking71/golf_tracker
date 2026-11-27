@@ -17,6 +17,9 @@ H/S/V 각각 최소·최대 슬라이더 6개로 검출 범위를 실시간 조�
 '새 프로필로 저장'을 눌러야 된다. 공 면적으로 min_area/max_area도 제안한다.
 
 Hue 최소가 Hue 최대보다 크면 빨강 경계를 넘는 범위다 (예: 170 ~ 8 = 170~179 + 0~8, 분홍 공).
+
+35단계: 여러 색 공을 함께 인식한다. "이 색으로 공 인식하기" 체크박스로 지금 프로필을 인식에 쓸지 정하고
+(바로 저장), "삭제" 버튼으로 프로필을 지운다. 실제 저장·삭제는 메인 창이 엔진에 맡긴다.
 """
 
 from PySide6.QtCore import Qt, Signal
@@ -59,8 +62,12 @@ class TuningDialog(QDialog):
     saved = Signal(str, dict)
     # 화면에서 공을 클릭해 색을 잡겠다는 요청. True면 '추가 샘플'(이전 샘플과 합침)
     pick_requested = Signal(bool)
+    # 35단계: (프로필 키, 켬/끔) - '이 색으로 공 인식하기' 체크박스를 바꿨을 때
+    detect_toggled = Signal(str, bool)
+    # 35단계: 프로필 키 - '삭제' 버튼 (확인을 받은 뒤 보낸다)
+    delete_requested = Signal(str)
 
-    def __init__(self, profiles: dict, active_profile: str, parent=None):
+    def __init__(self, profiles: dict, active_profile: str, parent=None, detect_keys=None):
         super().__init__(parent)
         self.setWindowTitle("검출 설정 (HSV 튜닝)")
         self.resize(460, 620)
@@ -70,9 +77,16 @@ class TuningDialog(QDialog):
         # 기본 동작을 쓴다 (메인 창이 이 인스턴스를 재사용한다).
 
         self._profiles = dict(profiles)
+        # 35단계: 공 인식에 함께 쓰는 프로필 키들
+        self._detect_keys: list[str] = list(detect_keys or [active_profile])
 
         layout = QVBoxLayout(self)
         layout.addLayout(self._build_profile_row())
+
+        # 35단계: 지금 프로필을 공 인식에 쓸지 (체크한 색은 모두 함께 찾는다)
+        self.detect_checkbox = QCheckBox("이 색으로 공 인식하기 (체크한 색은 모두 함께 인식)")
+        self.detect_checkbox.toggled.connect(self._on_detect_toggled)
+        layout.addWidget(self.detect_checkbox)
 
         self._sliders: dict[str, QSlider] = {}
         self._value_labels: dict[str, QLabel] = {}
@@ -89,6 +103,51 @@ class TuningDialog(QDialog):
 
         self._load_profile_into_sliders(active_profile)
         self._select_profile_in_combo(active_profile)
+        self._update_detect_checkbox()
+
+    def current_key(self) -> str | None:
+        """35단계: 콤보에서 지금 고른 프로필 키 (새 이름을 입력하는 중이면 None)."""
+        key = self.profile_combo.currentData()
+        if key is not None and self.profile_combo.currentText() == self._profiles.get(key, {}).get("name", key):
+            return key
+        return None
+
+    def _update_detect_checkbox(self) -> None:
+        """체크박스를 지금 프로필이 인식에 쓰이는지에 맞춘다 (시그널은 보내지 않는다)."""
+        key = self.current_key()
+        self.detect_checkbox.blockSignals(True)
+        self.detect_checkbox.setEnabled(key is not None)
+        self.detect_checkbox.setChecked(key is not None and key in self._detect_keys)
+        self.detect_checkbox.blockSignals(False)
+
+    def _on_detect_toggled(self, checked: bool) -> None:
+        key = self.current_key()
+        if key is None:
+            return
+        if not checked and self._detect_keys == [key]:
+            QMessageBox.information(self, "공 인식 색", "공 인식에 쓰는 색이 최소 1개는 있어야 합니다.")
+            self._update_detect_checkbox()
+            return
+        self.detect_toggled.emit(key, checked)
+
+    def set_detect_keys(self, keys) -> None:
+        """메인 창이 실제로 저장된 '인식에 쓰는 색' 목록을 알려 준다."""
+        self._detect_keys = list(keys)
+        self._update_detect_checkbox()
+
+    def _on_delete_clicked(self) -> None:
+        """35단계: '삭제' - 지금 프로필을 지운다 (확인을 받는다)."""
+        key = self.current_key()
+        if key is None:
+            QMessageBox.information(self, "삭제", "삭제할 프로필을 목록에서 골라 주세요.")
+            return
+        if len(self._profiles) <= 1:
+            QMessageBox.warning(self, "삭제", "프로필은 최소 1개가 있어야 합니다.")
+            return
+        name = self._profiles[key].get("name", key)
+        if QMessageBox.question(self, "삭제", f"'{name}' 검출 색을 삭제할까요?") != QMessageBox.Yes:
+            return
+        self.delete_requested.emit(key)
 
     def _build_profile_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -217,17 +276,25 @@ class TuningDialog(QDialog):
         save_new_button.clicked.connect(self._on_save_new_clicked)
         row.addWidget(save_new_button)
 
+        # 35단계: 지금 프로필 삭제
+        delete_button = QPushButton("삭제")
+        delete_button.clicked.connect(self._on_delete_clicked)
+        row.addWidget(delete_button)
+
         close_button = QPushButton("닫기")
         close_button.clicked.connect(self.close)
         row.addWidget(close_button)
         return row
 
-    def refresh_profiles(self, profiles: dict, active_profile: str) -> None:
-        """메인 창에서 다이얼로그를 다시 열 때, 최신 프로필 목록으로 갱신한다."""
+    def refresh_profiles(self, profiles: dict, active_profile: str, detect_keys=None) -> None:
+        """메인 창에서 다이얼로그를 다시 열 때(또는 삭제 뒤), 최신 프로필 목록으로 갱신한다."""
         self._profiles = dict(profiles)
+        if detect_keys is not None:
+            self._detect_keys = list(detect_keys)
         self._refresh_profile_combo()
         self._load_profile_into_sliders(active_profile)
         self._select_profile_in_combo(active_profile)
+        self._update_detect_checkbox()
 
     def _refresh_profile_combo(self) -> None:
         self.profile_combo.blockSignals(True)
@@ -247,6 +314,7 @@ class TuningDialog(QDialog):
         key = self.profile_combo.itemData(index)
         if key is not None:
             self._load_profile_into_sliders(key)
+        self._update_detect_checkbox()
 
     def _load_profile_into_sliders(self, key: str) -> None:
         profile = self._profiles.get(key)
@@ -319,6 +387,7 @@ class TuningDialog(QDialog):
             min_area, max_area = self._suggested_area
 
         profile = {
+            **existing,  # 35단계: area_scale 등 이 창에 없는 값은 그대로 둔다
             "name": name,
             "hsv_lower": lower,
             "hsv_upper": upper,
@@ -331,3 +400,4 @@ class TuningDialog(QDialog):
         self._refresh_profile_combo()
         self._select_profile_in_combo(key)
         self.saved.emit(key, profile)
+        self._update_detect_checkbox()
