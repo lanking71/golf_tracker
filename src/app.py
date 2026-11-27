@@ -19,6 +19,7 @@
 """
 
 import logging
+import os
 import signal
 import sys
 
@@ -113,3 +114,18 @@ def restart_command(sim: bool) -> tuple[str, list[str], str]:
     if getattr(sys, "frozen", False):
         return sys.executable, arguments, str(BASE_DIR)
     return sys.executable, [str(BASE_DIR / "main.py"), *arguments], str(BASE_DIR)
+
+
+def prepare_restart_environment() -> None:
+    """36단계: exe가 자기 자신을 다시 실행하기 직전에 부른다 (화면의 '시뮬레이터 모드' 전환).
+
+    한 파일짜리 exe(PyInstaller onefile)는 켜질 때 내용물을 임시 폴더(_MEIxxxx)에 풀어서 실행한다.
+    exe가 새 exe를 띄우면 새 exe는 환경 변수를 물려받아 '부모가 풀어 둔 임시 폴더를 그대로 쓰는'
+    자식 프로세스로 착각한다. 그런데 부모는 곧바로 꺼지면서 그 임시 폴더를 지우므로, 새 exe가
+    `No module named 'cv2.load_config_py3'` 오류로 멈췄다 (현장: 시뮬레이터 모드를 끄면 오류).
+
+    PYINSTALLER_RESET_ENVIRONMENT=1을 넣어 두면 새 exe가 '처음 켜진 독립 프로그램'으로 시작해서
+    자기 임시 폴더를 새로 푼다 (PyInstaller 6.9 이상). 개발 중(python main.py)에는 필요 없다.
+    """
+    if getattr(sys, "frozen", False):
+        os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"

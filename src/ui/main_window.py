@@ -959,12 +959,14 @@ class MainWindow(QMainWindow):
             self.sim_mode_action.setChecked(not want_sim)
             self.sim_mode_action.blockSignals(False)
             return
-        from src.app import restart_command
+        from src.app import prepare_restart_environment, restart_command
 
         program, arguments, workdir = restart_command(want_sim)
         logger.info("모드 전환: %s로 다시 시작합니다", target)
         # 통신 포트·카메라를 먼저 놓아야 새로 시작한 프로그램이 바로 쓸 수 있다
         self.engine.shutdown()
+        # 36단계: exe일 때 새 exe가 꺼져 가는 지금 프로그램의 임시 폴더를 쓰지 않게 한다
+        prepare_restart_environment()
         QProcess.startDetached(program, arguments, workdir)
         QApplication.quit()
 

@@ -145,3 +145,6 @@ exe = EXE(
 import shutil  # noqa: E402
 
 shutil.copyfile(os.path.join(ROOT_DIR, 'packaging', 'run_sim.bat'), os.path.join(DISTPATH, 'run_sim.bat'))
+# 36단계: exe를 그냥 더블클릭하면 '화면 없는 엔진'으로 켜져서 아무 창도 안 뜬다 (컨트롤 프로그램이 띄우는 용도).
+# 사람이 화면과 함께 켤 수 있게 run_ui.bat(같은 폴더 exe를 --ui로 실행)도 함께 둔다.
+shutil.copyfile(os.path.join(ROOT_DIR, 'packaging', 'run_ui.bat'), os.path.join(DISTPATH, 'run_ui.bat'))
