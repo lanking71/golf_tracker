@@ -49,6 +49,11 @@ DEFAULT_STATIC_SETTINGS = {
     # 현장에서 수집할 때 매트 위에 서 있던 사람의 신발(x9.4~9.9)이 '홀컵'으로 기억돼 홀 번호가 밀렸다.
     # 컵은 x1.4~2.6으로 보인다.
     "max_area_ratio": 4.0,
+    # 37단계: 자동 수집(캘리브레이션 직후·실행 시·시작 위치 등록 때) 사용 여부.
+    # 홀컵을 마우스로 직접 지정하게 된 뒤로는 자동 수집이 오히려 매트 위의 공을 고정 물체로 잘못 기억하는 일이
+    # 있어서, 현장 설정(settings.json / settings.default.json)에서는 false로 끈다. 설정 메뉴의
+    # '고정 물체 다시 찾기 (고급)'(수동 수집)은 이 값과 상관없이 된다. (코드 기본값 true = 예전 동작)
+    "auto_scan": True,
 }
 # 수집 프레임 중 이 비율 이상 보여야 고정 물체로 본다
 MIN_PRESENT_RATIO = 0.8
@@ -345,6 +350,13 @@ def number_holes(objects: list[StaticObject], expected_area_at, to_mm, min_area_
             holes.append(obj)
     # 위 -> 아래로 먼저 정렬한 뒤, y 차이가 작은 것끼리는 같은 줄로 보고 왼쪽 -> 오른쪽
     number_by_position(holes)
+
+
+def hole_numbers_mm(points) -> list[int]:
+    """37단계: mm 점 목록에 홀 번호를 붙여 (같은 순서로) 돌려준다. 규칙은 number_by_position과 같다."""
+    objects = [StaticObject(0.0, 0.0, 0.0, 0.0, x_mm=float(x), y_mm=float(y)) for x, y in points]
+    number_by_position(objects)
+    return [obj.hole for obj in objects]
 
 
 def number_by_position(holes: list[StaticObject]) -> None:

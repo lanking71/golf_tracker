@@ -10,6 +10,7 @@ HSV 슬라이더로 실시간 튜닝하는 TuningDialog와 달리, 이 다이얼
 - 왜곡 자동 맞추기(k1·k2) + k2 슬라이더 + 매트에 맞춰 확대 (30단계)
 - 화면 180도 회전 (31단계, 바로 저장)
 - 검출 색 여러 개 함께 쓰기(목록 체크박스) · 지운 기본 프로필 기억 (35단계)
+- 음성 안내: 켬/끔, 상황별, 소리 크기, 들어 보기 (38단계, 바로 저장)
 같은 '폼' 형태의 설정을 다룬다. 실시간 카메라 미리보기는 필요 없다.
 
 프로필 목록 조작(선택·추가·삭제·이름 변경)은 클릭하는 즉시
@@ -22,6 +23,7 @@ config/settings.json에 저장된다. 매트 설정은 '매트 설정 저장' �
 """
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -32,9 +34,11 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
 
 from src.calibration import (
@@ -57,6 +61,7 @@ from src.detector import (
 )
 from src.lens import DEFAULT_UNDISTORT_K1, DEFAULT_UNDISTORT_K2, parse_fit_corners
 from src.protocol_server import DEFAULT_ENABLED, DEFAULT_PORT
+from src.voice import voice_settings
 
 PROFILE_KEY_ROLE = Qt.UserRole
 
@@ -64,6 +69,16 @@ PROFILE_KEY_ROLE = Qt.UserRole
 # 30단계: 자동 맞추기가 찾은 값(예: k1 -0.702)이 반올림되지 않게 0.01 -> 0.001 단위로 바꿨다.
 # 22단계에는 k1 하나만 써서 약 -0.59보다 작으면 화면 끝이 접혔지만, k2(+)를 함께 쓰면 k1이 더 작아도
 # 접히지 않는다 (현장 자동 맞추기 결과 k1 -0.70, k2 +0.43). 그래서 범위를 넓혔다.
+# 38단계: 음성 안내 상황별 체크박스 (설정 키, 글자)
+VOICE_EVENT_LABELS = (
+    ("ready", "준비 완료 - \"공이 준비되었습니다. 퍼팅하세요.\""),
+    ("tracking", "추적 시작 - \"볼 추적을 합니다.\""),
+    ("result", "결과 - 홀인 번호 / 정지 거리 / 매트 밖"),
+)
+# 37단계: 설정창 기본 높이(px). 화면이 이보다 작으면 화면 높이에 맞춘다 (_fitting_height)
+SETTINGS_DIALOG_HEIGHT = 860
+# 화면 위아래(작업 표시줄·창 제목줄)에 남길 여유(px)
+SCREEN_MARGIN_PX = 80
 K_SLIDER_STEPS_PER_UNIT = 1000
 # 33단계: 시작 구역 지름 입력 범위(mm)
 ZONE_DIAMETER_MIN_MM = 60
@@ -89,6 +104,10 @@ class SettingsDialog(QDialog):
     lens_preview_finished = Signal()
     # 30단계: '왜곡 자동 맞추기' 버튼. 메인 창이 엔진에 맡기고 결과를 show_autofit_result()로 돌려준다
     lens_autofit_requested = Signal()
+    # 38단계: 음성 안내 설정을 바꿨을 때 (바꾼 값만 담은 dict: enabled / events / volume)
+    voice_changed = Signal(dict)
+    # 38단계: '들어 보기' 버튼
+    voice_test_requested = Signal()
     # 31단계: '화면 180도 회전' 체크박스. 값 = 회전 각도(0 또는 180). 메인 창이 엔진에 맡겨 바로 저장한다
     rotation_requested = Signal(int)
     # 카메라 화면에 가로·세로 격자선을 그릴지 (직선이 곧은지 보기 쉽게)
@@ -105,7 +124,8 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("설정")
-        self.resize(460, 860)
+        # 37단계: 화면이 작으면 창이 화면 밖으로 나가지 않게 높이를 줄인다 (내용은 스크롤로 본다)
+        self.resize(480, _fitting_height(SETTINGS_DIALOG_HEIGHT))
         # settings.json에 저장돼 있는 렌즈 값 (취소할 때 이 값으로 되돌린다)
         self._saved_lens: dict = _lens_dict(DEFAULT_UNDISTORT_K1, DEFAULT_UNDISTORT_K2, False, None)
         # 매트에 맞춰 확대에 쓸 매트 네 모서리 (자동 맞추기가 찾거나 저장돼 있던 것, 원본 대비 비율)
@@ -117,16 +137,28 @@ class SettingsDialog(QDialog):
         self._detect_keys: list[str] = []
         self._deleted: list[str] = []
 
-        layout = QVBoxLayout(self)
+        # 37단계: 내용이 화면보다 길어서 아래(저장·닫기 등)가 안 보였다 -> 내용은 스크롤 영역 안에 넣고,
+        # '닫기' 버튼만 스크롤 밖 맨 아래에 고정한다.
+        outer = QVBoxLayout(self)
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setObjectName("settings_scroll")
+        self.scroll_area.setWidgetResizable(True)  # 창 폭에 맞춰 내용 폭이 늘어나게
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setObjectName("settings_content")
+        layout = QVBoxLayout(content)
         layout.addLayout(self._build_profile_section())
         layout.addLayout(self._build_mat_section())
         layout.addLayout(self._build_protocol_section())
         layout.addLayout(self._build_lens_section())
+        layout.addLayout(self._build_voice_section())
         layout.addStretch(1)
+        self.scroll_area.setWidget(content)
+        outer.addWidget(self.scroll_area, 1)
 
         close_button = QPushButton("닫기")
         close_button.clicked.connect(self.close)
-        layout.addWidget(close_button)
+        outer.addWidget(close_button)
 
         self.reload_from_settings()
 
@@ -318,6 +350,58 @@ class SettingsDialog(QDialog):
 
         return layout
 
+    def _build_voice_section(self) -> QVBoxLayout:
+        """38단계: 음성 안내 칸. 바꾸는 즉시 적용·저장된다 (메인 화면 '음성' 버튼과 서로 맞춰진다)."""
+        layout = QVBoxLayout()
+        layout.setSpacing(8)
+        title = QLabel("음성 안내")
+        title.setObjectName("section")
+        layout.addWidget(title)
+
+        self.voice_enabled_checkbox = QCheckBox("음성 안내 켜기 (메인 화면 '음성' 버튼과 같음)")
+        self.voice_enabled_checkbox.toggled.connect(lambda on: self.voice_changed.emit({"enabled": on}))
+        layout.addWidget(self.voice_enabled_checkbox)
+
+        self.voice_event_checkboxes: dict[str, QCheckBox] = {}
+        for key, text in VOICE_EVENT_LABELS:
+            checkbox = QCheckBox(text)
+            checkbox.toggled.connect(lambda on, k=key: self.voice_changed.emit({"events": {k: on}}))
+            layout.addWidget(checkbox)
+            self.voice_event_checkboxes[key] = checkbox
+
+        volume_row = QHBoxLayout()
+        volume_row.addWidget(QLabel("소리 크기:"))
+        self.voice_volume_slider = QSlider(Qt.Horizontal)
+        self.voice_volume_slider.setRange(0, 100)
+        # 슬라이더를 놓았을 때만 저장한다 (끄는 동안 매번 저장하지 않게)
+        self.voice_volume_slider.sliderReleased.connect(
+            lambda: self.voice_changed.emit({"volume": self.voice_volume_slider.value() / 100})
+        )
+        volume_row.addWidget(self.voice_volume_slider, 1)
+        layout.addLayout(volume_row)
+
+        test_button = QPushButton("들어 보기")
+        test_button.clicked.connect(self.voice_test_requested.emit)
+        layout.addWidget(test_button)
+        return layout
+
+    def set_voice_enabled(self, enabled: bool) -> None:
+        """메인 화면 버튼으로 바꿨을 때 체크박스를 맞춘다 (시그널은 보내지 않는다)."""
+        self.voice_enabled_checkbox.blockSignals(True)
+        self.voice_enabled_checkbox.setChecked(enabled)
+        self.voice_enabled_checkbox.blockSignals(False)
+
+    def _load_voice_widgets(self, settings: dict) -> None:
+        voice = voice_settings(settings.get("voice"))
+        self.set_voice_enabled(bool(voice["enabled"]))
+        for key, checkbox in self.voice_event_checkboxes.items():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(bool(voice["events"].get(key, True)))
+            checkbox.blockSignals(False)
+        self.voice_volume_slider.blockSignals(True)
+        self.voice_volume_slider.setValue(int(round(float(voice.get("volume", 1.0)) * 100)))
+        self.voice_volume_slider.blockSignals(False)
+
     # ------------------------------------------------------------------
     # 불러오기 / 새로고침
     # ------------------------------------------------------------------
@@ -361,6 +445,7 @@ class SettingsDialog(QDialog):
         self.rotate_checkbox.setChecked(camera.get("rotate", 0) == 180)
         self.rotate_checkbox.blockSignals(False)
 
+        self._load_voice_widgets(settings)
         self._refresh_profile_list()
 
     def _refresh_profile_list(self) -> None:
@@ -666,3 +751,12 @@ def _lens_dict(k1: float, k2: float, fit_to_mat: bool, mat_fit_corners) -> dict:
         "fit_to_mat": bool(fit_to_mat) and mat_fit_corners is not None,
         "mat_fit_corners": mat_fit_corners,
     }
+
+
+def _fitting_height(preferred: int) -> int:
+    """37단계: 창 높이를 화면(작업 표시줄 제외) 안에 들어오게 줄인다. 화면 정보를 모르면 preferred 그대로."""
+    screen = QGuiApplication.primaryScreen()
+    if screen is None:
+        return preferred
+    available = screen.availableGeometry().height() - SCREEN_MARGIN_PX
+    return max(400, min(preferred, available))

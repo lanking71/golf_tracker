@@ -129,6 +129,8 @@ def make_test_settings(tmp_dir: str, **overrides) -> mock._patch:
         # 테스트에서는 실제 통신 포트를 열지 않는다
         "protocol": {"enabled": False, "port": 9000, "status_hz": 30},
         "storage": {"db_path": str(Path(tmp_dir) / "results.db")},
+        # 38단계: 테스트 중에 실제 스피커로 말하지 않게 음성 안내는 끈다 (음성 테스트는 가짜 음성 엔진을 쓴다)
+        "voice": {"enabled": False},
     }
     settings.update(overrides)
 

@@ -94,7 +94,8 @@
         "scan_duration": 3.0,
         "still_tolerance_px": 4,
         "rim_accept_ratio": 0.8,
-        "max_area_ratio": 4.0
+        "max_area_ratio": 4.0,
+        "auto_scan": false
     },
     "hole": {
         "enabled": true,
@@ -177,5 +178,25 @@
         "fps": 60,
         "drag_speed_per_mm": 6.0,
         "drag_mode": "pull"
+    },
+    "voice": {
+        "enabled": true,
+        "engine_mode": false,
+        "volume": 1.0,
+        "rate": 0.0,
+        "events": {
+            "ready": true,
+            "tracking": true,
+            "result": true
+        },
+        "texts": {
+            "ready": "공이 준비되었습니다. 퍼팅하세요.",
+            "tracking": "볼 추적을 합니다.",
+            "hole": "홀인! {hole}번 홀입니다.",
+            "stop": "정지. 거리 {distance}미터.",
+            "lost": "공이 매트 밖으로 나갔습니다.",
+            "voice_on": "음성 안내를 켰습니다.",
+            "test": "음성 안내 시험입니다. 공이 준비되었습니다."
+        }
     }
 }

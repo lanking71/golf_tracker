@@ -25,7 +25,9 @@ import sys
 
 from PySide6.QtCore import QCoreApplication, QTimer
 
+from src.config import load_settings
 from src.engine import VisionEngine
+from src.voice import VoiceAnnouncer, voice_settings
 from src.log_setup import setup_logging
 from src.paths import BASE_DIR
 
@@ -63,6 +65,12 @@ def run_headless(sim: bool = False) -> int:
     app = QCoreApplication(sys.argv)
     engine = _create_engine(sim)
     app.aboutToQuit.connect(engine.shutdown)
+    # 38단계: 화면 없는 엔진 모드는 게임이 소리를 낼 수 있어서, voice.engine_mode를 켰을 때만 음성 안내를 한다
+    announcer = None
+    if voice_settings(load_settings().get("voice")).get("engine_mode"):
+        announcer = VoiceAnnouncer(engine)
+        logger.info("음성 안내: 엔진 모드에서도 켬 (voice.engine_mode)")
+    app.voice_announcer = announcer  # 프로그램이 도는 동안 사라지지 않게 붙잡아 둔다
 
     # 통신 포트를 못 열었으면 컨트롤이 접속할 수 없으므로 의미가 없다.
     # 원인은 엔진이 이미 로그에 남겼으니(engine.start) 여기서는 종료 코드만 돌려준다.

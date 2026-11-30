@@ -165,6 +165,29 @@ QDialog {
 QDialog QLabel {
     color: white;
 }
+
+/* 37단계: 설정창 스크롤 영역 (내용이 화면보다 길 때) */
+QScrollArea#settings_scroll, QWidget#settings_content {
+    background-color: #1B4332;
+    border: none;
+}
+QScrollBar:vertical {
+    background-color: #2D6A4F;
+    width: 12px;
+    margin: 0;
+    border-radius: 6px;
+}
+QScrollBar::handle:vertical {
+    background-color: #D4A017;
+    min-height: 40px;
+    border-radius: 6px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+}
 QComboBox {
     background-color: #2D6A4F;
     color: white;

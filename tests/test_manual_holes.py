@@ -8,7 +8,11 @@ from src.config import load_settings
 from src.engine import VisionEngine
 from src.static_objects import StaticObject, StaticObjectMap
 from src.tracker import TrackerState
-from src.ui.main_window import HOLE_EDIT_ACTIVE_TEXT, HOLE_EDIT_BUTTON_TEXT, VIEW_CAMERA, MainWindow
+from unittest import mock
+
+from PySide6.QtWidgets import QMessageBox
+
+from src.ui.main_window import EDIT_APPLY_TEXT, EDIT_HOLES, EDIT_ZONE, VIEW_CAMERA, MainWindow
 from tests.base import EngineTestCase, qt_app
 from tests.fake_camera import MAT_CORNERS
 
@@ -174,68 +178,100 @@ class MouseEditTests(EngineTestCase):
         x, y = self.engine.calibration.real_to_pixel(x_mm, y_mm)
         return int(round(x)), int(round(y))
 
-    def test_hole_edit_add_move_remove(self):
+    def test_hole_edit_changes_are_saved_only_on_apply(self):
+        # 37단계: 홀컵 지정 모드 - 바꾼 내용은 작업 사본에만 있고 '적용'을 눌러야 저장된다
         window = self.window
-        window._toggle_hole_edit()
-        self.assertEqual(window.hole_edit_button.text(), HOLE_EDIT_ACTIVE_TEXT)
+        window._start_hole_edit()
+        self.assertEqual(window._edit_mode, EDIT_HOLES)
+        self.assertTrue(window._edit_buttons[EDIT_APPLY_TEXT].isVisible())
+        self.assertFalse(window.hole_edit_button.isEnabled())  # 모드 중에는 다른 버튼을 막는다
         window._on_camera_clicked(*self.frame_point(2000, 1000))  # 추가
-        self.assertEqual(len(self.engine.hole_positions_mm()), 1)
+        self.assertEqual(len(window._hole_draft), 1)
+        self.assertEqual(self.engine.hole_positions_mm(), [])  # 아직 저장 안 됨
         # 잡고 끌어서 놓기 = 옮기기 (새로 추가되지 않는다)
         window._on_camera_clicked(*self.frame_point(2020, 1000))
         window._on_camera_dragged(*self.frame_point(2500, 1200))
         self.step()  # 끄는 중에도 그리기가 오류 없이 된다
         window._on_camera_released(*self.frame_point(2500, 1200))
+        self.assertEqual(len(window._hole_draft), 1)
+        self.assertAlmostEqual(window._hole_draft[0][0], 2500, delta=15)
+        window._on_camera_clicked(*self.frame_point(3500, 500))  # 하나 더
+        # 홀컵 위에서 오른쪽 클릭 = 지우기
+        window._on_camera_hovered(*self.frame_point(3500, 500))
+        window._on_camera_right_clicked()
+        self.assertEqual(len(window._hole_draft), 1)
+        window._apply_edit()
+        self.assertIsNone(window._edit_mode)
+        self.assertFalse(window._edit_buttons[EDIT_APPLY_TEXT].isVisible())
         x, y = self.engine.hole_positions_mm()[0]
-        self.assertEqual(len(self.engine.hole_positions_mm()), 1)
         self.assertAlmostEqual(x, 2500, delta=15)
         self.assertAlmostEqual(y, 1200, delta=15)
-        # 홀컵 위에서 오른쪽 클릭 = 지우기
-        window._on_camera_hovered(*self.frame_point(2500, 1200))
-        window._on_camera_right_clicked()
+        self.assertEqual(len(load_settings()["hole"]["positions_mm"]), 1)
+
+    def test_hole_edit_cancel_and_clear(self):
+        self.engine.set_manual_holes([(1000, 500), (2000, 500)])
+        window = self.window
+        window._start_hole_edit()
+        window._on_camera_clicked(*self.frame_point(3000, 1500))
+        window._cancel_edit()
+        self.assertEqual(self.engine.hole_positions_mm(), [(1000, 500), (2000, 500)])  # 그대로
+        window._start_hole_edit()
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            window._clear_hole_draft()
+        self.assertEqual(window._hole_draft, [])
+        window._apply_edit()
         self.assertEqual(self.engine.hole_positions_mm(), [])
-        window._toggle_hole_edit()
-        self.assertEqual(window.hole_edit_button.text(), HOLE_EDIT_BUTTON_TEXT)
 
     def test_hole_edit_needs_calibration(self):
         self.engine.calibration.invalidate()
-        self.window._toggle_hole_edit()
-        self.assertFalse(self.window._hole_edit)
+        self.window._start_hole_edit()
+        self.assertIsNone(self.window._edit_mode)
 
-    def test_drag_start_zone(self):
+    def test_zone_edit_click_drag_apply(self):
+        # 37단계: '시작 위치 등록' 버튼 -> 원을 클릭·끌기 -> '적용'
         self.engine.set_start_zone((800, 1000))
         window = self.window
-        window._on_camera_clicked(*self.frame_point(850, 1000))  # 원 안을 누름
+        window._on_button_clicked("시작 위치 등록")
+        self.assertEqual(window._edit_mode, EDIT_ZONE)
+        window._on_camera_clicked(*self.frame_point(1200, 1000))
         window._on_camera_dragged(*self.frame_point(1500, 900))
         self.step()
-        self.assertIsNotNone(window._zone_drag_mm)
         window._on_camera_released(*self.frame_point(1500, 900))
+        self.assertAlmostEqual(window._zone_draft[0], 1500, delta=15)
+        self.assertEqual(self.engine.auto.start_zone, (800, 1000))  # 아직 저장 안 됨
+        window._apply_edit()
         zone = self.engine.auto.start_zone
         self.assertAlmostEqual(zone[0], 1500, delta=15)
         self.assertAlmostEqual(zone[1], 900, delta=15)
         saved = load_settings()["auto"]["start_zone"]
         self.assertAlmostEqual(saved["x_mm"], zone[0], delta=0.5)
 
-    def test_click_creates_zone_when_none(self):
+    def test_zone_edit_cancel_keeps_zone(self):
+        self.engine.set_start_zone((800, 1000))
+        self.window._start_zone_edit()
+        self.window._on_camera_clicked(*self.frame_point(2000, 1000))
+        self.window._cancel_edit()
+        self.assertEqual(self.engine.auto.start_zone, (800, 1000))
+
+    def test_zone_edit_starts_at_default_when_none(self):
         self.engine.set_start_zone(None)
-        window = self.window
-        window._on_camera_clicked(*self.frame_point(600, 1000))
-        self.assertIsNotNone(window._zone_drag_mm)
-        window._on_camera_dragged(*self.frame_point(700, 950))
-        window._on_camera_released(*self.frame_point(700, 950))
-        zone = self.engine.auto.start_zone
-        self.assertAlmostEqual(zone[0], 700, delta=15)
-        self.assertAlmostEqual(zone[1], 950, delta=15)
+        self.window._start_zone_edit()
+        self.assertAlmostEqual(self.window._zone_draft[0], 4500 * 0.1)
+        self.window._apply_edit()
+        self.assertIsNotNone(self.engine.auto.start_zone)
 
-    def test_click_outside_zone_does_not_drag(self):
+    def test_click_outside_mode_does_nothing(self):
+        # 37단계: 지정 모드가 아니면 클릭·끌기로 시작 구역이 옮겨지지 않는다
         self.engine.set_start_zone((800, 1000))
-        self.window._on_camera_clicked(*self.frame_point(3000, 1000))
-        self.assertIsNone(self.window._zone_drag_mm)
+        self.window._on_camera_clicked(*self.frame_point(820, 1000))
+        self.window._on_camera_dragged(*self.frame_point(1500, 900))
+        self.window._on_camera_released(*self.frame_point(1500, 900))
+        self.assertEqual(self.engine.auto.start_zone, (800, 1000))
 
-    def test_zone_locked_while_armed(self):
-        self.engine.set_start_zone((800, 1000))
+    def test_zone_edit_locked_while_armed(self):
         self.engine.tracker.state = TrackerState.ARMED
-        self.window._on_camera_clicked(*self.frame_point(800, 1000))
-        self.assertIsNone(self.window._zone_drag_mm)
+        self.window._start_zone_edit()
+        self.assertIsNone(self.window._edit_mode)
 
 
 if __name__ == "__main__":

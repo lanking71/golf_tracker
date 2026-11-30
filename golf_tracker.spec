@@ -20,7 +20,8 @@
   명시적으로 적어 안전판을 둔다.
 - 이 프로그램이 전혀 쓰지 않는 PySide6 하위 모듈(QtWebEngine,
   QtQml/Quick, QtMultimedia 등 - 용량이 특히 큰 것들)은 excludes로
-  빼서 exe 용량과 빌드 시간을 줄인다.
+  빼서 exe 용량과 빌드 시간을 줄인다. (쓰는 것: QtCore/QtGui/QtWidgets,
+  QtNetwork(통신), QtTextToSpeech(38단계 음성 안내))
 - config/settings.default.json(기본값, 25단계부터 git이 관리하는 파일)·
   settings.md를 exe 안에 함께 담는다(datas). exe 옆에 config/settings.json이
   없으면 기본값을 딱 한 번 복사해서 꺼내놓고(src/config.py의
@@ -65,6 +66,7 @@ a = Analysis(
         'PySide6.QtGui',
         'PySide6.QtWidgets',
         'PySide6.QtNetwork',  # 통신 서버 (src/protocol_server.py)
+        'PySide6.QtTextToSpeech',  # 38단계: 음성 안내 (src/voice.py) - Windows 음성(sapi) 플러그인도 함께 담긴다
     ],
     hookspath=[],
     hooksconfig={},
@@ -99,7 +101,7 @@ a = Analysis(
         'PySide6.QtDesigner',
         'PySide6.QtHelp',
         'PySide6.QtSpatialAudio',
-        'PySide6.QtTextToSpeech',
+        # 38단계: QtTextToSpeech는 빼면 안 된다 (음성 안내 src/voice.py). 예전에는 이 목록에 있어서 exe에서 소리가 안 났다.
         'PySide6.Qt3DCore',
         'PySide6.Qt3DRender',
         'PySide6.Qt3DAnimation',

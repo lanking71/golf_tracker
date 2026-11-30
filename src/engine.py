@@ -191,6 +191,8 @@ class VisionEngine(QObject):
     changed = Signal()
     # 궤적에 점이 새로 기록됐을 때
     trajectory_updated = Signal()
+    # 38단계: 추적 대기(ARMED)가 됐을 때 = 공이 준비됨 (자동 흐름·'추적 준비' 버튼·앱의 ADD). 음성 안내가 쓴다
+    armed = Signal()
     # 공이 움직여서 추적 대기(ARMED)에서 추적(TRACKING)으로 자동 전환됐을 때
     tracking_started = Signal()
     # 정지·이탈로 추적이 자동 종료됐을 때 (종료 사유 문구를 함께 전달)
@@ -1166,7 +1168,10 @@ class VisionEngine(QObject):
         공이 시작점에서 움직이는 순간 process_frame이 자동으로 추적(TRACKING)을
         시작한다. 허용되는 상태(시작점 등록 후)가 아니면 False.
         """
-        return self.tracker.start_tracking()
+        if not self.tracker.start_tracking():
+            return False
+        self.armed.emit()  # 38단계: 음성 안내 '공이 준비되었습니다'
+        return True
 
     def abort(self) -> bool:
         """'추적 중지' / 앱의 ABORT: 추적 대기(ARMED)나 추적(TRACKING)을 멈추고 READY로 돌아간다."""
@@ -1475,6 +1480,7 @@ class VisionEngine(QObject):
                 " - 다음 퍼팅 준비" if keep else "",
             )
             self.protocol_handler.on_auto_init(action.position_mm)
+            self.armed.emit()  # 38단계: 음성 안내 '공이 준비되었습니다'
         elif action.kind == ACTION_DROP:
             if self.tracker.reset_trajectory():
                 logger.info(
@@ -1940,6 +1946,12 @@ class VisionEngine(QObject):
                 best, best_distance = index, distance
         return best
 
+    def set_manual_holes(self, points) -> None:
+        """37단계: 홀컵 목록을 한 번에 바꾸고 저장한다 (홀컵 지정 모드의 '적용')."""
+        self.manual_holes_mm = [(float(x), float(y)) for x, y in points]
+        logger.info("홀컵 %d개 저장", len(self.manual_holes_mm))
+        self._save_manual_holes()
+
     def add_manual_hole(self, x_mm: float, y_mm: float) -> None:
         """홀컵을 하나 추가한다 (홀컵 지정 모드에서 빈 곳 클릭)."""
         self.manual_holes_mm.append((float(x_mm), float(y_mm)))
@@ -2110,6 +2122,28 @@ class VisionEngine(QObject):
         """고정 물체를 모으는 중인지 (화면 안내용)."""
         return self.static_collector.active
 
+    def clear_static_objects(self) -> int:
+        """37단계: 자동으로 모은 고정 물체를 모두 지우고 저장한다 (직접 지정한 홀컵은 그대로). 지운 개수를 돌려준다.
+
+        설정 메뉴 '고정 물체 모두 지우기 (홀컵 제외)'. 직접 지정한 홀컵은 hole.positions_mm에 따로 있어서 영향이 없다.
+        """
+        if self.static_collector.active:
+            self._cancel_static_scan("모두 지우기")
+        removed = len([obj for obj in self.static_objects.objects if not obj.manual])
+        empty = StaticObjectMap(
+            [], self.frame_size, self.preprocessor.undistort_k1,
+            self.static_config["rim_accept_ratio"], self.preprocessor.lens_signature,
+        )
+        self.static_objects = empty
+        self._saved_static_objects = empty
+        settings = load_settings()
+        settings["static_objects"] = empty.to_settings()
+        save_settings(settings)
+        self._sync_manual_holes(force=True)
+        logger.info("고정 물체 %d개를 지웠습니다 (직접 지정한 홀컵은 그대로)", removed)
+        self.changed.emit()
+        return removed
+
     def rescan_static_objects(self) -> bool:
         """'고정 물체 다시 찾기' 버튼: 공을 치운 상태에서 고정 물체를 다시 모은다.
 
@@ -2124,6 +2158,8 @@ class VisionEngine(QObject):
         """고정 물체 수집을 시작한다 (scan_duration초 뒤 자동으로 끝나고 저장된다)."""
         if not self.static_config.get("enabled", True):
             return False
+        if kind == SCAN_AUTO and not self.static_config.get("auto_scan", True):
+            return False  # 37단계: 자동 수집 꺼짐 (설정 메뉴의 수동 수집만)
         if now is None:
             now = time.time()
         exclude = [self.tracker.start_position] if self.tracker.start_position is not None else []
