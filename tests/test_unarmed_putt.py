@@ -71,15 +71,42 @@ class UnarmedPuttTests(AutoEngineTestCase):
             self.step(ball=ball)
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
 
-    def test_ball_outside_circle_shows_notice_but_putt_still_counts(self):
-        ball = self.px_at(200)  # 여유보다 밖 (검색 범위 반경 + 150mm 안이라 보이기는 한다)
+    def test_ball_outside_circle_is_ignored(self):
+        # 39단계(버그 수정): 원(+ 여유 50mm) 밖의 공은 검출하지 않는다 - 원 옆에 모아 둔 다른 공을 잡지 않게
+        ball = self.px_at(200)
         for _ in range(15):
             self.step(ball=ball)
+        self.assertIsNone(self.engine.last_detection)
         self.assertEqual(self.engine.tracker.state, TrackerState.READY)
-        self.assertTrue(self.engine.auto.near_miss)
-        self.assertIn("원 밖", self.engine.auto_guide_text())
-        # 그대로 쳐도 기록된다
+        self.assertFalse(self.engine.auto.near_miss)
+        # 그 공을 쳐도 퍼팅으로 기록하지 않는다
         self.step(ball=(ball[0] + 30, ball[1]))
         self.step(ball=(ball[0] + 60, ball[1]))
-        self.assertEqual(self.engine.tracker.state, TrackerState.TRACKING)
-        self.assertFalse(self.engine.auto.near_miss)
+        self.assertEqual(self.engine.tracker.state, TrackerState.READY)
+
+    def test_other_balls_near_zone_are_not_detected(self):
+        # 원 안의 공만 잡고, 원 밖 (네모 검색 영역 모서리 쪽)에 놓인 다른 공은 버린다
+        self.camera.decoys = [self.px_at(150, 150)]  # 대각선으로 약 212mm (원 반경 100 + 여유 50 밖)
+        for _ in range(4):
+            self.step()
+        self.assertIsNone(self.engine.last_detection)
+        for _ in range(4):
+            self.step(ball=(300, 400))
+        self.assertEqual((self.engine.last_detection.x, self.engine.last_detection.y), (300, 400))
+
+    def test_no_zone_detects_nothing_while_waiting(self):
+        # 시작 구역이 없으면 공을 기다릴 때 아무 데도 찾지 않는다 (예전에는 매트 전체 - 여기저기 공을 잡음)
+        self.engine.set_start_zone(None)
+        for _ in range(15):
+            self.step(ball=(600, 400))
+        self.assertIsNone(self.engine.last_detection)
+        self.assertEqual(self.engine.tracker.state, TrackerState.READY)
+
+    def test_ready_with_start_point_stays_in_zone(self):
+        # 시작점이 남아 있는 READY에서 공을 오래 못 찾아도 매트 전체로 넓히지 않는다
+        self.engine.tracker.register_start_position(300, 400)
+        self.camera.ball = None
+        self.camera.decoys = [(800, 400)]  # 멀리 놓인 다른 공
+        for _ in range(20):
+            self.step()
+        self.assertIsNone(self.engine.last_detection)

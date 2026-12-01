@@ -132,8 +132,10 @@ RIM_STUCK_MIN_FRAMES = 3
 # 매트 영역 검색: 모서리 4점을 감싸는 사각형에 더하는 여유(px). 매트 가장자리의 공이 잘리지 않게
 MAT_ROI_MARGIN_PX = 20
 # 자동 흐름: 시작 구역을 찾을 때 반경에 더하는 여유(mm)
-# 34단계: 50 -> 150. 원 밖에 살짝 놓인 공도 찾아서(화면 표시·안내·준비 전 퍼팅 잡기) 쓴다
-ZONE_SEARCH_MARGIN_MM = 150
+# 39단계(버그 수정): 공을 기다릴 때 찾는 범위 = 시작 구역 원 반경 + 원 가장자리 여유(auto.start_zone_margin_mm)
+# + 이 값(공 몸통 반쯤). 34단계에는 '반경 + 150mm' 네모 안을 찾아서, 원 옆에 모아 둔 다른 공들까지 검출됐다
+# (현장: "시작 위치 원 밖의 공도 여러 개 검출된다"). 네모 모서리 쪽은 _zone_filter가 원 거리로 한 번 더 거른다.
+ZONE_SEARCH_PAD_MM = 25
 # 화면 안내에 '자리 고쳐 놓기' 문구를 보여줄 시간(초)
 AUTO_NOTICE_S = 3.0
 
@@ -483,6 +485,9 @@ class VisionEngine(QObject):
             self.rejected_candidates += 1
             logger.debug("검색 후보 버림 (%d, %d): 예상 진행 방향·거리와 맞지 않음", raw_detection.x, raw_detection.y)
             raw_detection = None
+        if raw_detection is not None and not self._zone_accepts(plan, raw_detection):
+            # 39단계: 시작 구역을 찾는 중인데 원(+ 가장자리 여유) 밖의 공 -> 없는 것으로 본다 (원 옆에 둔 다른 공)
+            raw_detection = None
         detection = raw_detection
         outside_mat = False
         if (
@@ -584,17 +589,21 @@ class VisionEngine(QObject):
         # 26단계 자동 흐름: 공이 놓이기를 기다릴 때(시작점 없는 READY, 결과가 나온 FINISHED)는
         # 시작 구역 원(반경 + 여유)만 찾는다. anywhere 모드면 매트 영역 전체(아래)에서 찾는다.
         state = self.tracker.state
-        waiting = (state == TrackerState.READY and self.tracker.start_position is None) or (
-            state == TrackerState.FINISHED
-        )
+        # 39단계: 자동 흐름에서는 READY(시작점이 있어도)·FINISHED 모두 '공을 기다리는 중'으로 보고 시작 구역 안만 찾는다.
+        # (예전에는 시작점이 있는 READY에서 공을 계속 못 찾으면 매트 전체로 넓혀서, 다른 곳에 놓인 공을 잡았다)
+        waiting = state in (TrackerState.READY, TrackerState.FINISHED)
         zone_mm = self.auto_zone_mm()
-        if self._auto_active() and waiting and zone_mm is not None and not self.auto.anywhere:
-            center = self.calibration.real_to_pixel(*zone_mm)
+        if self._auto_active() and waiting and not self.auto.anywhere:
+            center = self.calibration.real_to_pixel(*zone_mm) if zone_mm is not None else None
             if center is not None:
-                radius_mm = self.auto.zone_radius_mm + ZONE_SEARCH_MARGIN_MM
+                radius_mm = self._zone_accept_radius_mm() + ZONE_SEARCH_PAD_MM
                 radius = to_px_radius(center, radius_mm, 150)
                 roi = _square_roi(center, radius, self.frame_size)
                 plan = SearchPlan(roi if roi is not None else EMPTY_ROI, center, radius, "zone")
+            else:
+                # 39단계: 시작 구역이 아직 없으면 아무 데도 찾지 않는다 (예전에는 매트 전체를 찾아서 여기저기 놓인
+                # 공을 잡았다 - 현장 로그: 2m 떨어진 공을 '원 밖의 공'으로 계속 검출). '시작 위치 등록'으로 구역을 정하면 찾는다.
+                plan = SearchPlan(EMPTY_ROI, None, None, "zone")
 
         # 26단계(0절): '화면 전체' 검색이라도 캘리브레이션이 있으면 매트 영역만 찾는다.
         # 매트 밖은 어차피 매트 밖 필터에서 버려지는데, 색 범위를 넓히면 바닥·벽의 잡티 덩어리가 많아져서
@@ -607,6 +616,20 @@ class VisionEngine(QObject):
                 if plan.reason == "full":
                     plan.reason = "mat"
         return plan
+
+    def _zone_accept_radius_mm(self) -> float:
+        """39단계: 시작 구역에서 공으로 받아 주는 반경(mm) = 원 반경 + 가장자리 여유 (자동 흐름 in_zone과 같은 기준)."""
+        return self.auto.zone_radius_mm + self.auto.zone_margin_mm
+
+    def _zone_accepts(self, plan: SearchPlan, detection) -> bool:
+        """39단계: 시작 구역을 찾는 중(plan.reason == "zone")이면 원(+ 여유) 안의 공만 받는다. 그 밖의 검색은 그대로."""
+        if plan.reason != "zone":
+            return True
+        zone_mm = self.auto_zone_mm()
+        ball_mm = self.calibration.pixel_to_real(detection.x, detection.y)
+        if zone_mm is None or ball_mm is None:
+            return True
+        return math.hypot(ball_mm[0] - zone_mm[0], ball_mm[1] - zone_mm[1]) <= self._zone_accept_radius_mm()
 
     def _mat_roi(self):
         """매트 모서리 4점을 감싸는 사각형 + 여유 (x, y, 폭, 높이). 매트 밖 필터를 끄거나 캘리브레이션 전이면 None."""
