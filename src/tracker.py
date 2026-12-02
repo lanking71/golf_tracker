@@ -147,7 +147,8 @@ class Tracker:
         },
         "save": {TrackerState.FINISHED},
         # 26단계 자동 흐름: 저장된 캘리브레이션이 유효하면 대기(IDLE)에서 바로 READY로 (버튼 없이)
-        "auto_ready": {TrackerState.IDLE},
+        # 40단계: 앱의 ALIGN이 성공한 직후(CALIBRATING)에도 자동 흐름이면 바로 READY로 (engine._apply_alignment)
+        "auto_ready": {TrackerState.IDLE, TrackerState.CALIBRATING},
     }
 
     def __init__(self, settings: dict | None = None, hole_settings: dict | None = None):
@@ -258,7 +259,7 @@ class Tracker:
         return self._transition("calibrate", TrackerState.CALIBRATING)
 
     def enter_ready(self) -> bool:
-        """26단계 자동 흐름: IDLE에서 바로 READY로 간다 (캘리브레이션 버튼 생략, 시작점은 아직 없음)."""
+        """26단계 자동 흐름: IDLE(또는 앱 ALIGN 직후의 CALIBRATING)에서 바로 READY로 간다 (시작점은 아직 없음)."""
         return self._transition("auto_ready", TrackerState.READY)
 
     def register_start_position(self, x: int, y: int, keep_previous: bool = False) -> bool:

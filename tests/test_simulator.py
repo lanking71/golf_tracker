@@ -374,7 +374,7 @@ class SimEngineFlowTest(SimEngineTestCase):
         self.engine.protocol_handler.on_client_connected(None)
         hello = self.messages[0]
         self.assertEqual(hello["cmd"], "HELLO")
-        self.assertEqual(hello["version"], "2.6")
+        self.assertEqual(hello["version"], "2.7")
         self.assertIs(hello["sim"], True)
         self.assertEqual((hello["mat_w_mm"], hello["mat_h_mm"]), (3000.0, 1000.0))
         self.assertTrue(hello["calibrated"])

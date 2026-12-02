@@ -70,6 +70,7 @@ from src.static_objects import (
     RADIUS_MARGIN_PX,
     StaticObject,
     number_by_position,
+    hole_numbers_mm,
     MIN_OBJECT_AREA_PX,
     MIN_OBJECT_AREA_RATIO,
     SCAN_AUTO,
@@ -277,6 +278,12 @@ class VisionEngine(QObject):
         self.protocol_server.command_received.connect(self.protocol_handler.handle)
         # 새 앱이 접속하면 인사(HELLO)와 현재 상태를 보낸다.
         self.protocol_server.client_connected.connect(self.protocol_handler.on_client_connected)
+        # 40단계: 홀컵·시작 구역·매트 크기가 바뀌었을 수 있는 알림이 오면 핸들러가 비교해서,
+        # 바뀌었으면 접속한 모든 앱에 LAYOUT 이벤트를 보낸다 (앱이 다시 접속하지 않아도 새 좌표를 받는다).
+        self.changed.connect(self.protocol_handler.check_layout)
+        self.auto_changed.connect(self.protocol_handler.check_layout)
+        # 캘리브레이션이 무효가 된 순간(처리 조건이 바뀜)도 HELLO.calibration.valid가 바뀌므로 알린다
+        self.calibration_invalidated.connect(lambda _reason: self.protocol_handler.check_layout())
 
         # 카메라에서 프레임을 정상적으로 읽고 있는지 (앱의 STATUS.camera로 알려 준다).
         # 아직 첫 프레임을 읽기 전이거나 끊겨 있으면 False.
@@ -1164,6 +1171,12 @@ class VisionEngine(QObject):
         self.corner_problem = None
         self._save_calibration()
         self.tracker.calibrate()
+        # 40단계(버그 수정): 앱의 ALIGN 뒤에 엔진이 CALIBRATING에 머물러서 자동 흐름이 멈췄다 (공을 놓아도
+        # 준비·추적이 안 되고, 앱이 INIT을 따로 보내야만 움직였다). 자동 흐름이 켜져 있으면 캘리브레이션이 끝난
+        # 것이므로 바로 READY로 가서, 엔진을 켰을 때처럼 공을 시작 구역에 놓으면 스스로 준비하게 한다.
+        # (이 함수는 앱의 ALIGN에서만 쓴다. 화면의 '캘리브레이션' 버튼은 모서리를 고치는 동안 CALIBRATING에 있어야 해서 그대로)
+        if self._auto_active() and self.tracker.enter_ready():
+            logger.info("자동 흐름: 앱의 ALIGN이 끝나 바로 준비 상태(READY)로 갑니다")
 
     def register_start(self) -> str:
         """'시작 위치 등록': 지금 검출된 공을 시작점으로 등록한다.
@@ -2075,7 +2088,20 @@ class VisionEngine(QObject):
         return True
 
     def hole_list(self) -> list[dict]:
-        """홀컵 목록 [{id, x_mm, y_mm}] (프로토콜 HELLO.holes용). 캘리브레이션 전이면 mm는 null."""
+        """홀컵 목록 [{id, x_mm, y_mm}] (프로토콜 HELLO.holes·LAYOUT용, 홀 번호 순서).
+
+        40단계: 직접 지정한 홀컵(hole.positions_mm)이 있으면 저장된 mm 값으로 바로 만든다.
+        예전에는 카메라 사진을 한 장 처리한 뒤에야 홀컵 목록이 만들어져서, 엔진이 켜진 직후(약 1초 안)에
+        접속한 앱은 빈 목록 []을 받았다. 번호 규칙은 홀인 판정(_sync_manual_holes)과 같은 hole_numbers_mm.
+        직접 지정한 홀컵이 없으면 예전처럼 자동으로 찾은 고정 물체에서 만든다 (캘리브레이션 전이면 mm는 null).
+        """
+        if self.manual_holes_mm:
+            numbers = hole_numbers_mm(self.manual_holes_mm)
+            holes = [
+                {"id": number, "x_mm": round(x, 1), "y_mm": round(y, 1)}
+                for number, (x, y) in zip(numbers, self.manual_holes_mm)
+            ]
+            return sorted(holes, key=lambda hole: hole["id"])
         result = []
         for hole in self.static_objects.holes():
             mm = self.calibration.pixel_to_real(hole.x, hole.y)

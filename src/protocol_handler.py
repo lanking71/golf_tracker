@@ -20,6 +20,7 @@ UI 없이도 테스트할 수 있다. 상세 규격은 docs/PROTOCOL.md 참고.
     PROFILE     공 검출 프로필(공 색 설정) 조회·변경. 선택: name
     PING       연결 확인 (PONG으로 응답)
     AUTO        자동 흐름 켜기/끄기 (enabled=true/false, 2.5)
+    LAYOUT      매트 크기·시작 구역·홀컵 좌표·캘리브레이션 좌표를 지금 값으로 받기 (2.7)
     SIM_PUTT    (시뮬레이터 모드에서만, 2.6) 가상 퍼팅. speed+angle 또는 outcome(HOLE_IN/STOP/LOST/CANCEL)
     SIM_PLACE   (시뮬레이터 모드에서만, 2.6) 가상 공을 시작 구역에 놓기
     SIM_REMOVE  (시뮬레이터 모드에서만, 2.6) 가상 공을 치우기 (진짜 모드에서는 셋 다 NG not_sim)
@@ -32,6 +33,7 @@ UI 없이도 테스트할 수 있다. 상세 규격은 docs/PROTOCOL.md 참고.
                 event=CANCEL: 자리 고쳐 놓기로 퍼팅을 취소함 (RESULT 없음, 2.5)
                 event=LAUNCH: 출발 속도·방향 (출발 후 약 0.12초에 1회, 2.6). LAUNCH 뒤에 CANCEL이 올 수 있다
     INIT        event=AUTO: 자동 흐름이 시작점을 잡음 (2.5)
+    LAYOUT      event=CHANGED: 매트 크기·시작 구역·홀컵 좌표·캘리브레이션이 바뀜 (2.7)
     ADDR        event=IN/OUT: 공이 어드레스 위치 안으로 들어오거나 나갈 때 1회
     RESULT      추적이 끝났을 때(정지/이탈/홀인) 결과 1회
 
@@ -59,7 +61,10 @@ logger = logging.getLogger("protocol")
 #      TRACK event=CANCEL(자리 고쳐 놓기로 퍼팅 취소) 추가.
 # 2.6: HELLO에 매트 크기(mat_w_mm, mat_h_mm)와 시뮬레이터 여부(sim), TRACK event=LAUNCH(출발 속도·방향),
 #      RESULT.launch_speed / launch_angle, 시뮬레이터 명령 SIM_PUTT / SIM_PLACE / SIM_REMOVE 추가.
-PROTOCOL_VERSION = "2.6"
+# 2.7: LAYOUT 명령(매트 크기·시작 구역·홀컵 좌표·캘리브레이션 좌표 조회)과 LAYOUT event=CHANGED(바뀌면 모든 앱에
+#      알림) 추가. HELLO.calibration(매트 네 모서리 픽셀·화면 크기·픽셀->mm 변환표·유효 여부) 추가.
+#      HELLO.holes는 카메라 사진이 오기 전에도 저장된 홀컵(직접 지정)을 담는다.
+PROTOCOL_VERSION = "2.7"
 
 # config/settings.json의 "protocol" 항목에 없을 때 쓸 기본값
 DEFAULT_ADDR_RADIUS_MM = 100
@@ -122,6 +127,9 @@ class ProtocolHandler:
         self._prev_sample: tuple[float, float, float] | None = None  # (x, y, 시각)
         # 마지막 추적 결과 (GET_RESULT로 다시 받을 수 있다)
         self._last_result: dict | None = None
+        # 2.7: 앱들에 마지막으로 알린 배치(매트 크기·시작 구역·홀컵). 바뀌면 LAYOUT 이벤트를 보낸다.
+        # 처음에는 None -> 첫 check_layout은 기준값만 잡고 보내지 않는다 (접속한 앱은 HELLO로 받았으므로).
+        self._last_layout: dict | None = None
 
         # 지금 처리 중인 명령의 응답 방법 (handle()이 명령마다 정하고 끝나면 되돌린다)
         self._reply = self._send
@@ -164,6 +172,7 @@ class ProtocolHandler:
                 "GET_RESULT": self._cmd_get_result,
                 "PING": self._cmd_ping,
                 "AUTO": self._cmd_auto,
+                "LAYOUT": self._cmd_layout,
                 "SIM_PUTT": self._cmd_sim_putt,
                 "SIM_PLACE": self._cmd_sim_place,
                 "SIM_REMOVE": self._cmd_sim_remove,
@@ -219,6 +228,7 @@ class ProtocolHandler:
         """
         reply = self._reply_function(client)
         frame_size = getattr(self._engine, "frame_size", None)
+        layout = self.layout()
         reply({
             "cmd": "HELLO",
             "version": PROTOCOL_VERSION,
@@ -231,17 +241,81 @@ class ProtocolHandler:
             "frame_w": frame_size[0] if frame_size else None,
             "frame_h": frame_size[1] if frame_size else None,
             # 2.4: 홀컵 목록 (고정 물체 중 컵으로 본 것, 홀 번호 순서). 모르면 빈 목록
-            "holes": self._engine.hole_list() if hasattr(self._engine, "hole_list") else [],
+            # 2.7: 직접 지정한 홀컵은 카메라 사진이 오기 전에도 들어 있다
+            "holes": layout["holes"],
             # 2.5: 자동 흐름 켜짐 여부와 저장된 시작 구역 (매트 mm, 없으면 null)
             "auto": self._engine.auto.enabled,
-            "start_zone": self._zone_dict(),
+            "start_zone": layout["start_zone"],
             # 2.6: 측정 영역(매트) 크기. 게임이 가상 그린을 매트 크기에 맞춰 그릴 때 쓴다
-            "mat_w_mm": self.calibration.mat_width_mm,
-            "mat_h_mm": self.calibration.mat_height_mm,
+            "mat_w_mm": layout["mat_w_mm"],
+            "mat_h_mm": layout["mat_h_mm"],
             # 2.6: 시뮬레이터 모드인지 (true면 진짜 퍼팅이 아니라 가상 퍼팅. SIM_* 명령을 쓸 수 있다)
             "sim": self._simulator is not None,
+            # 2.7: 캘리브레이션 좌표값 (매트 네 모서리 픽셀, 화면 크기, 픽셀->mm 변환표)
+            "calibration": layout["calibration"],
         })
         reply(self._build_status(time.time()))
+        # 이 앱은 지금 배치를 HELLO로 받았다 -> 이 값을 기준으로 다음 변화를 알린다
+        self._last_layout = layout
+
+    # ------------------------------------------------------------------
+    # 2.7: 배치(매트 크기·시작 구역·홀컵 좌표) 조회와 변경 알림
+    # ------------------------------------------------------------------
+    def layout(self) -> dict:
+        """지금 배치: 매트 크기, 시작 구역, 홀컵 목록 (모두 매트 mm 좌표, 원점은 매트 왼쪽 위) + 캘리브레이션 좌표."""
+        return {
+            "mat_w_mm": self.calibration.mat_width_mm,
+            "mat_h_mm": self.calibration.mat_height_mm,
+            "start_zone": self._zone_dict(),
+            "holes": self._engine.hole_list() if hasattr(self._engine, "hole_list") else [],
+            "calibration": self._calibration_dict(),
+        }
+
+    def _calibration_dict(self) -> dict:
+        """2.7: 저장된 캘리브레이션 좌표값 (엔진 화면에서 찍은 매트 네 모서리).
+
+        - corners: 처리 화면의 픽셀 좌표 4점, 좌상 -> 우상 -> 우하 -> 좌하. 이 네 점이 매트 (0,0), (가로,0),
+          (가로,세로), (0,세로) mm에 해당한다. 없으면 빈 목록.
+        - frame_w / frame_h: 이 모서리를 찍은 화면 크기(픽셀). 없으면 null.
+        - matrix: 화면 픽셀 -> 매트 mm 변환표(3x3 원근 변환 행렬). 없으면 null.
+        - valid: 지금 처리 조건(해상도·렌즈 보정·회전)에서 쓸 수 있는지 (HELLO.calibrated와 같다).
+        참고용 값이다. 화면 회전·렌즈 보정이 바뀌면 corners가 맞지 않으므로 ALIGN corners로 되돌려 보내지 말고
+        ALIGN use_saved를 쓴다.
+        """
+        cal = self.calibration
+        frame_size = cal.frame_size
+        matrix = cal.matrix
+        return {
+            "valid": cal.is_calibrated(),
+            "corners": [[int(x), int(y)] for x, y in cal.corners],
+            "frame_w": int(frame_size[0]) if frame_size else None,
+            "frame_h": int(frame_size[1]) if frame_size else None,
+            "matrix": [[round(float(v), 9) for v in row] for row in matrix.tolist()] if matrix is not None else None,
+        }
+
+    def _cmd_layout(self, message: dict) -> None:
+        """LAYOUT 명령: 지금 배치를 돌려준다 (언제든 가능, 상태와 상관없음)."""
+        self._respond({"cmd": "LAYOUT", "result": "OK", **self.layout()})
+
+    def check_layout(self) -> None:
+        """배치가 바뀌었으면 접속한 모든 앱에 LAYOUT event=CHANGED를 보낸다.
+
+        엔진의 changed / auto_changed 알림마다 불린다 (홀컵 지정 '적용', 시작 위치 등록, 시작 구역 크기,
+        화면 180도 회전, 캘리브레이션·ALIGN, 매트 크기 변경 등). 알림은 자주 오지만 바뀐 게 없으면 아무것도 보내지 않는다.
+        """
+        layout = self.layout()
+        if self._last_layout is None:
+            self._last_layout = layout  # 첫 기준값 (접속한 앱은 HELLO로 이미 받았다)
+            return
+        if layout == self._last_layout:
+            return
+        self._last_layout = layout
+        logger.info(
+            "배치 바뀜 -> 앱에 LAYOUT 알림 (매트 %sx%smm, 시작 구역 %s, 홀컵 %d개, 캘리브레이션 모서리 %s)",
+            layout["mat_w_mm"], layout["mat_h_mm"], layout["start_zone"], len(layout["holes"]),
+            layout["calibration"]["corners"],
+        )
+        self._send({"cmd": "LAYOUT", "event": "CHANGED", **layout})
 
     def _zone_dict(self):
         zone = self._engine.auto.start_zone

@@ -307,7 +307,7 @@ class AutoEngineTests(AutoEngineTestCase):
         replies.clear()
         handler.on_client_connected("A")
         hello = replies[0]
-        self.assertEqual(hello["version"], "2.6")
+        self.assertEqual(hello["version"], "2.7")
         self.assertTrue(hello["auto"])
         self.assertIsNotNone(hello["start_zone"]["x_mm"])
 
@@ -376,3 +376,37 @@ class RimAndMatSearchTests(EngineTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AppAlignInAutoFlowTests(AutoEngineTestCase):
+    """40단계(버그 수정): 자동 흐름에서 앱이 ALIGN을 보내도 자동 흐름이 멈추지 않아야 한다.
+
+    예전에는 ALIGN 뒤 CALIBRATING에 머물러서, 공을 시작 구역에 놓아도 준비(ARMED)가 되지 않았다
+    (앱이 INIT을 따로 보내야만 움직임 -> 현장에서는 '통신이 안 된다'로 보임).
+    """
+
+    def test_align_use_saved_keeps_auto_flow_running(self):
+        self.register_zone()
+        self.camera.ball = None
+        for _ in range(4):
+            self.step()
+        handler = self.engine.protocol_handler
+        replies = []
+        handler._send_to = lambda client, message: replies.append(message)
+        handler.handle({"cmd": "ALIGN", "use_saved": True}, "A")
+        self.assertEqual(replies[-1]["result"], "OK")
+        self.assertEqual(self.engine.tracker.state, TrackerState.READY)
+        # 공을 시작 구역에 놓으면 스스로 준비된다
+        for _ in range(30):
+            self.step(ball=(300, 400))
+        self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
+
+    def test_align_without_auto_flow_stays_calibrating(self):
+        # 자동 흐름을 끄면 예전과 같이 CALIBRATING (앱이 INIT -> ADD를 보낸다)
+        self.engine.auto.enabled = False
+        handler = self.engine.protocol_handler
+        replies = []
+        handler._send_to = lambda client, message: replies.append(message)
+        handler.handle({"cmd": "ALIGN", "use_saved": True}, "A")
+        self.assertEqual(replies[-1]["result"], "OK")
+        self.assertEqual(self.engine.tracker.state, TrackerState.CALIBRATING)

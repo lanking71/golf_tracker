@@ -1,4 +1,4 @@
-# 볼 트래커 통신 규격 (프로토콜 v2.6 · 엔진 39단계 기준)
+# 볼 트래커 통신 규격 (프로토콜 v2.7 · 엔진 40단계 기준)
 
 **메인 컨트롤(Flutter 앱·게임) 개발자에게 전달하는 문서입니다. 이 문서만 보면 연동하고, 문제가 생겼을 때 원인을 찾을 수 있습니다.**
 
@@ -6,7 +6,11 @@
 - **메인 컨트롤**(Flutter 앱·게임): 엔진에 접속해서 명령을 보내고 결과를 받습니다. **클라이언트**입니다.
 
 > 문서 고침: 2026-12-01. 화면 180도 회전(31단계)·매트 4420x1920(30단계)·홀컵 직접 지정(31·37단계)·시작 구역 밖 공 무시(39단계) 이후 상황을 반영했습니다.
-> **통신 메시지의 형식(이름·필드)은 2.6에서 바뀐 것이 없습니다.** 바뀐 것은 "좌표가 가리키는 자리"와 "엔진이 공을 찾는 범위"입니다 (1·2절).
+> **2.7 (2026-12-02, 엔진 40단계)**: 기존 명령·필드는 그대로라 2.6용 앱도 동작합니다. 추가·변경:
+> - `LAYOUT` 명령(매트 크기·시작 구역·홀컵·캘리브레이션 좌표를 언제든 조회)과 `LAYOUT` `event:"CHANGED"` 알림(바뀌면 모든 앱에 자동 전송) — 10-13, 11-10
+> - `HELLO.calibration`: 캘리브레이션 좌표값(매트 네 모서리 픽셀·화면 크기·픽셀→mm 변환표·유효 여부) — 11-1
+> - `HELLO.holes`: 엔진이 켜진 직후(카메라 사진이 오기 전)에 접속해도 저장된 홀컵이 들어 있음 (예전에는 빈 목록 `[]`)
+> - **버그 수정**: 자동 흐름에서 앱이 `ALIGN`을 보내면 엔진이 `CALIBRATING`에 머물러 **공을 놓아도 준비·추적이 안 되던 문제** → 이제 `ALIGN` 성공 뒤 바로 `READY`가 되어 자동 흐름이 계속됩니다 (10-1)
 
 ---
 
@@ -92,10 +96,12 @@
 ```
 1. 접속 (TCP 9000)
 2. HELLO 받기 → 확인: calibrated=true, start_zone≠null, camera="OK", mat_w_mm=4420, mat_h_mm=1920
+   (홀컵 9개 = HELLO.holes, 캘리브레이션 좌표 = HELLO.calibration)
 3. (필요할 때만) {"cmd":"ALIGN","use_saved":true}     ← corners·width_mm·height_mm는 보내지 않음
 4. SET_ADDR는 보내지 않음                              ← 시작 구역은 엔진 것을 씀
 5. 기다리기: 공을 원에 놓으면 INIT(event AUTO) → STATUS(ARMED)
              치면 TRACK START → TRACK LAUNCH → STATUS(TRACKING)... → STATUS(FINISHED) → RESULT
+             엔진 화면에서 홀컵·시작 구역·캘리브레이션을 바꾸면 → LAYOUT(event CHANGED)
 ```
 앱은 3번까지만 하고 나머지는 **받기만** 하면 됩니다.
 
@@ -128,7 +134,8 @@
 | 매트 크기 (지금 4420 × 1920mm) | `HELLO.mat_w_mm`, `mat_h_mm` | 안 됨 (매번 받기) |
 | 시작 구역 (지금 약 (375, 956)mm, 반경 150mm) | `HELLO.start_zone` | 안 됨 |
 | 홀컵 9개 위치·번호 | `HELLO.holes` | 안 됨 |
-| 캘리브레이션 모서리 (픽셀) | `ALIGN` 응답의 `corners` | **보내지 말 것** (`use_saved` 사용) |
+| 캘리브레이션 좌표 (모서리 픽셀·화면 크기·변환표) | `HELLO.calibration`, `LAYOUT` (2.7) | 참고용으로 받기만. **`ALIGN corners`로 되돌려 보내지 말 것** (`use_saved` 사용) |
+| 바뀐 배치 | `LAYOUT` `event:"CHANGED"` (2.7) | 받으면 화면의 그린·홀컵·시작 위치를 다시 그리기 |
 | 처리 화면 크기 (지금 1920 × 1080) | `HELLO.frame_w`, `frame_h` | 참고용 |
 
 ### 2-3. 회전을 또 바꾸면?
@@ -288,6 +295,7 @@ IDLE ─ALIGN→ CALIBRATING ─INIT→ READY ─ADD→ ARMED ─공이 움직�
 RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지움)
 ```
 - 저장된 캘리브레이션이 맞으면 엔진은 켜지자마자 `READY`입니다 (자동 흐름).
+- 자동 흐름에서 앱이 `ALIGN`을 보내 성공하면 `CALIBRATING`을 거쳐 바로 `READY`가 됩니다 (2.7). 자동 흐름을 끈 경우는 예전처럼 `CALIBRATING`에 머물고, 앱이 `INIT` → `ADD`를 보냅니다.
 
 ---
 
@@ -351,6 +359,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | `STATUS` | 지금 상태 물어보기 | `STATUS` |
 | `GET_RESULT` | 마지막 결과 다시 받기 | `RESULT` |
 | `PING` | 연결 확인 | `PONG` |
+| `LAYOUT` | 매트 크기·시작 구역·홀컵·캘리브레이션 좌표 받기 (2.7) | `LAYOUT` |
 | `SIM_PUTT` / `SIM_PLACE` / `SIM_REMOVE` | 가상 퍼팅 (시뮬레이터 모드만) | 같은 이름 |
 
 ### 10-1. ALIGN: 매트 캘리브레이션
@@ -369,7 +378,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 - `width_mm`, `height_mm` (선택): 매트 크기를 바꿉니다. **지금 매트(4420×1920)와 다른 값을 보내면 안 됩니다.** 보통은 빼세요.
 - `type`: `"REQ"` (생략 가능).
 - `corners`와 `use_saved`를 함께 보내면 `bad_option`.
-- 응답 (성공하면 상태 `CALIBRATING`):
+- 응답 (성공하면 상태 `CALIBRATING`. **자동 흐름이 켜져 있으면 바로 `READY`** - 2.7, 아래 주의):
   ```json
   {"cmd":"ALIGN","result":"OK","method":"saved","width_mm":4420,"height_mm":1920,
    "corners":[[123.0,88.5],[1801.2,92.0],[1795.4,1000.3],[130.8,995.1]]}
@@ -378,6 +387,8 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
   - `corners`: 적용된 모서리(픽셀). 참고용입니다. **앱에 저장했다가 다시 보내지 마세요.**
 - NG 이유: `bad_state`(추적 대기·추적 중), `bad_size`, `bad_type`, `bad_option`, `not_calibrated`(저장값 없음/처리 조건이 바뀌어 맞지 않음), `no_frame`, `mat_not_found`, `bad_corners`, `corners_out_of_frame`
 - NG이면 엔진의 캘리브레이션과 매트 크기는 **그대로**입니다.
+- **주의 (2.7에서 고침)**: 2.6까지는 자동 흐름에서도 `ALIGN` 뒤 `CALIBRATING`에 머물러서, 공을 시작 구역에 놓아도 준비(`ARMED`)가 되지 않았습니다 (앱이 `INIT`을 따로 보내야 했음). 앱이 접속할 때마다 `ALIGN`을 보내는 구조라면 "접속은 되는데 결과가 안 온다"로 보였습니다. 2.7부터는 자동 흐름이면 `ALIGN` 성공 뒤 바로 `READY`입니다.
+- `ALIGN`이 성공해서 캘리브레이션·매트 크기가 바뀌면 응답 뒤에 `LAYOUT` 알림이 옵니다 (11-10).
 
 ### 10-2. SET_ADDR: 어드레스 위치 지정
 ```json
@@ -462,21 +473,54 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 ```
 - 응답: `{"cmd":"PONG","ts":1764563512345}`. 앱이 몇 초마다 보내서 연결이 살아 있는지 확인하는 데 씁니다.
 
+### 10-13. LAYOUT: 배치·캘리브레이션 좌표 받기 (2.7)
+```json
+{"cmd":"LAYOUT"}
+```
+- 언제든(상태와 상관없이) 지금 값을 돌려줍니다. 물어본 앱에게만.
+- 응답:
+  ```json
+  {"cmd":"LAYOUT","result":"OK",
+   "mat_w_mm":4420,"mat_h_mm":1920,
+   "start_zone":{"x_mm":375.2,"y_mm":956.4,"radius_mm":150.0},
+   "holes":[{"id":1,"x_mm":2166.3,"y_mm":142.2},{"id":2,"x_mm":2873.0,"y_mm":147.6}, "... 9개"],
+   "calibration":{"valid":true,
+                  "corners":[[59,156],[1856,140],[1859,900],[90,943]],
+                  "frame_w":1920,"frame_h":1080,
+                  "matrix":[[2.362661727,-0.093065456,-124.878830791],
+                            [0.021289576,2.391085522,-374.265426410],
+                            [-0.000019642,-0.000018868,1.0]]}}
+  ```
+  | 필드 | 뜻 |
+  |---|---|
+  | `mat_w_mm`, `mat_h_mm` | 매트 크기 (mm) |
+  | `start_zone` | 시작 구역 원 `{x_mm, y_mm, radius_mm}` 또는 `null` |
+  | `holes` | 홀컵 목록 `{id, x_mm, y_mm}` (홀 번호 순서, 6-3 규칙). `RESULT.hole` 번호와 같음 |
+  | `calibration.valid` | 지금 쓸 수 있는 캘리브레이션인지 (`HELLO.calibrated`와 같음) |
+  | `calibration.corners` | 엔진 화면에서 찍은 **매트 네 모서리의 화면 픽셀 좌표**. 순서 좌상 → 우상 → 우하 → 좌하. 이 네 점이 매트 (0,0) / (가로,0) / (가로,세로) / (0,세로) mm입니다. 없으면 `[]` |
+  | `calibration.frame_w`, `frame_h` | 이 모서리를 찍은 화면 크기(픽셀). 없으면 `null` |
+  | `calibration.matrix` | 화면 픽셀 → 매트 mm **변환표**(3×3 원근 변환 행렬). 없으면 `null` |
+- 변환표 쓰는 법 (픽셀 (px, py) → mm): `w = m[2][0]*px + m[2][1]*py + m[2][2]`, `x_mm = (m[0][0]*px + m[0][1]*py + m[0][2]) / w`, `y_mm = (m[1][0]*px + m[1][1]*py + m[1][2]) / w`.
+  엔진이 좌표를 모두 mm로 바꿔서 보내므로 **보통 앱은 이 계산을 할 필요가 없습니다** (카메라 영상을 앱이 따로 받아 그 위에 그릴 때 등에만).
+- **주의**: `corners`는 화면 회전·렌즈 보정·해상도가 바뀌면 맞지 않습니다. 저장해 두었다가 `ALIGN corners`로 되돌려 보내지 말고 `ALIGN use_saved`를 쓰세요.
+
 ---
 
 ## 11. 엔진 → 컨트롤 메시지 (이벤트)
 
 ### 11-1. HELLO: 접속 인사 (접속 직후 1번)
 ```json
-{"cmd":"HELLO","version":"2.6","state":"READY","calibrated":true,"camera":"OK","profile":"빨강",
+{"cmd":"HELLO","version":"2.7","state":"READY","calibrated":true,"camera":"OK","profile":"빨강",
  "frame_w":1920,"frame_h":1080,
  "holes":[{"id":1,"x_mm":2166.3,"y_mm":142.2},{"id":2,"x_mm":2873.0,"y_mm":147.6}, "... 9개"],
  "auto":true,"start_zone":{"x_mm":375.2,"y_mm":956.4,"radius_mm":150.0},
- "mat_w_mm":4420,"mat_h_mm":1920,"sim":false}
+ "mat_w_mm":4420,"mat_h_mm":1920,"sim":false,
+ "calibration":{"valid":true,"corners":[[59,156],[1856,140],[1859,900],[90,943]],
+                "frame_w":1920,"frame_h":1080,"matrix":[[2.3627,-0.0931,-124.88],[0.0213,2.3911,-374.27],[-0.0000196,-0.0000189,1.0]]}}
 ```
 | 필드 | 뜻 | 앱이 할 일 |
 |---|---|---|
-| `version` | 프로토콜 버전 `"2.6"`. 앞자리가 바뀌면 호환 안 됨 | 앞자리 확인 |
+| `version` | 프로토콜 버전 `"2.7"`. 앞자리가 바뀌면 호환 안 됨 | 앞자리 확인 |
 | `state` | 지금 상태 (7절) | |
 | `calibrated` | 쓸 수 있는 캘리브레이션이 있는지 | `false`면 엔진 화면에서 캘리브레이션 필요 |
 | `camera` | `"OK"` / `"LOST"` | `LOST`면 카메라 확인 안내 |
@@ -487,6 +531,11 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | `start_zone` | 시작 구역 `{x_mm, y_mm, radius_mm}` 또는 `null` | 게임 화면에 시작 위치 표시. `null`이면 "시작 위치 등록 필요" |
 | `mat_w_mm`, `mat_h_mm` | 매트 크기 | **게임 그린 크기로 사용** |
 | `sim` | 시뮬레이터 모드인지 | `true`면 "시뮬레이터" 표시 |
+| `calibration` (2.7) | 캘리브레이션 좌표값 `{valid, corners, frame_w, frame_h, matrix}` (10-13 표) | 참고용 |
+
+- `holes` (2.7): 직접 지정한 홀컵은 **엔진이 켜진 직후에 접속해도** 들어 있습니다. (2.6까지는 카메라 사진을 한 장 처리하기 전에 접속하면 `[]`)
+- `frame_w`, `frame_h`는 엔진이 카메라 사진을 아직 못 받았으면 `null`입니다. 저장된 캘리브레이션의 화면 크기는 `calibration.frame_w/h`에 있습니다.
+- 접속한 뒤에 배치가 바뀌면 `LAYOUT` 알림이 옵니다 (11-10). 다시 접속할 필요가 없습니다.
 
 ### 11-2. STATUS: 상태·실시간 좌표
 ```json
@@ -565,6 +614,20 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 {"cmd":"ADDR","event":"OUT"}
 ```
 - `SET_ADDR`를 보냈을 때만. 공이 반경 안으로 들어오면 `IN`, 반경의 1.2배 밖으로 나가면 `OUT`.
+
+### 11-10. LAYOUT CHANGED: 배치·캘리브레이션이 바뀜 (2.7)
+```json
+{"cmd":"LAYOUT","event":"CHANGED","mat_w_mm":4420,"mat_h_mm":1920,
+ "start_zone":{"x_mm":375.2,"y_mm":956.4,"radius_mm":150.0},
+ "holes":[{"id":1,"x_mm":2166.3,"y_mm":142.2}, "..."],
+ "calibration":{"valid":true,"corners":[[59,156],[1856,140],[1859,900],[90,943]],"frame_w":1920,"frame_h":1080,"matrix":[["..."]]}}
+```
+- 필드는 `LAYOUT` 응답(10-13)과 같고, `result` 대신 `"event":"CHANGED"`가 붙습니다. 접속한 **모든** 앱에 갑니다.
+- 보내는 때 (바뀐 것이 있을 때만, 같은 값이면 안 보냄):
+  - 엔진 화면 "홀컵 지정" → "적용", "시작 위치 등록" → "적용", 시작 구역 지름 변경
+  - "화면 180도 회전" (시작 구역·홀컵·모서리가 모두 옮겨짐)
+  - 캘리브레이션 다시 하기, 앱의 `ALIGN` 성공 (모서리·매트 크기 변경), 캘리브레이션이 무효가 됨 (`valid:false`)
+- 앱은 받은 값으로 게임 화면의 그린·홀컵·시작 위치를 다시 그리면 됩니다.
 
 ---
 
@@ -755,6 +818,8 @@ Future<void> main() async {
       case 'RESULT':
         if (m['reason'] == 'HOLE_IN') print('${m['hole']}번 홀인!');
         print('거리 ${m['distance_mm']}mm');
+      case 'LAYOUT': // 2.7: 엔진에서 홀컵·시작 구역·캘리브레이션을 바꿈 -> 다시 그리기
+        if (m['event'] == 'CHANGED') print('배치 바뀜: 홀컵 ${(m['holes'] as List).length}개, 시작 구역 ${m['start_zone']}');
       case 'DISCONNECTED':
         print('연결 끊김 - 다시 접속하세요');
     }
@@ -790,6 +855,7 @@ Future<void> main() async {
 **앱 개발 체크리스트**
 - [ ] 엔진 IP·포트를 앱 설정 화면에서 바꿀 수 있게 (하드코딩 금지)
 - [ ] 매트 크기·홀컵·시작 구역은 `HELLO`에서 받기 (앱에 저장한 예전 값 지우기)
+- [ ] `LAYOUT` `event:"CHANGED"`를 받으면 화면 다시 그리기 (2.7)
 - [ ] `ALIGN`은 `use_saved:true`만 (예전 `corners`, `width_mm`/`height_mm` 보내지 않기)
 - [ ] `SET_ADDR` 보내지 않기 (보내려면 `HELLO.start_zone` 값 그대로)
 - [ ] `x`/`y`가 `null`인 경우 처리
@@ -823,7 +889,10 @@ Future<void> main() async {
 | `엔진 시작 실패 - 통신 포트 9000을(를) 열 수 없습니다` | 포트를 다른 프로그램(또는 두 번째 볼트래커)이 쓰는 중 |
 | `컨트롤 접속: 192.168.0.20:51234 (현재 1대)` | 앱이 접속함 |
 | `컨트롤 접속 끊김: ...` | 앱 연결이 끊김 |
+| `명령 수신: ALIGN (id=1)` | 앱이 보낸 명령을 받음 (`STATUS`·`PING`은 너무 잦아서 남기지 않음). **앱이 무엇을 보내는지 여기서 확인** |
 | `명령 거절: ALIGN -> NG (bad_corners)` | 앱이 보낸 명령이 거절됨 (13절) |
+| `자동 흐름: 앱의 ALIGN이 끝나 바로 준비 상태(READY)로 갑니다` | 2.7: 앱의 ALIGN 뒤 자동 흐름 계속 |
+| `배치 바뀜 -> 앱에 LAYOUT 알림 (...)` | 2.7: 홀컵·시작 구역·캘리브레이션이 바뀌어 앱에 알림 |
 | `알 수 없는 명령: 'FOO'` / `JSON이 아닌 입력을 받음` | 앱이 형식이 틀린 메시지를 보냄 |
 | `상태 요약 - ... 접속 1대, 상태 READY ...` | 10초마다. 접속 수와 상태 |
 
@@ -841,6 +910,7 @@ Future<void> main() async {
 | 엔진 29~31단계 (2.6 그대로) | 새 카메라 1920×1080, 매트 **4420×1920**, **화면 180도 회전**(좌표가 회전된 화면 기준), 홀컵 직접 지정 9개 |
 | 엔진 35단계 (2.6 그대로) | 등록된 여러 색 공을 함께 인식 |
 | 엔진 39단계 (2.6 그대로) | 공을 기다릴 때 **시작 구역 원 안의 공만** 검출, 시작 구역이 없으면 찾지 않음 |
+| **2.7** (엔진 40단계) | `LAYOUT` 명령·`LAYOUT CHANGED` 알림, `HELLO.calibration`(캘리브레이션 좌표), `HELLO.holes`가 엔진 켠 직후에도 들어 있음, 자동 흐름에서 `ALIGN` 뒤 바로 `READY`(버그 수정) |
 
 ### 17-2. 초기 손그림 규격과의 대응
 | 손그림 (앱 → 엔진) | JSON | 손그림 (엔진 → 앱) | JSON |
