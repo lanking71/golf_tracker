@@ -1002,6 +1002,15 @@ class MainWindow(QMainWindow):
             if center is None:
                 continue
             radius = max(3, radius_of(center_mm, cup_mm if hole.manual else None, hole))
+            if self._show_trajectory and hole.hole == self._holed_cup():
+                # 42단계: 공이 들어간 컵 - 골드로 채우고 "HOLE IN 3" (다음 퍼팅이 시작될 때까지)
+                cv2.circle(frame, center, radius, START_POINT_COLOR_BGR, -1, cv2.LINE_AA)
+                cv2.circle(frame, center, radius, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.putText(
+                    frame, f"HOLE IN {hole.hole}", (center[0] - 55, center[1] - radius - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, START_POINT_COLOR_BGR, 2, cv2.LINE_AA,
+                )
+                continue
             cv2.circle(frame, center, radius, STATIC_OBJECT_COLOR_BGR, 2, cv2.LINE_AA)
             cv2.putText(
                 frame, f"H{hole.hole}", (center[0] - 12, center[1] - radius - 6),
@@ -1826,7 +1835,10 @@ class MainWindow(QMainWindow):
         if self._show_trajectory and self.tracker.state != TrackerState.CALIBRATING:
             # 27단계: 궤적을 카메라 화면 위에 픽셀 좌표 그대로 그린다. 시작점은 아래 _draw_start_point가 그린다.
             points = [(p.x, p.y) for p in self.tracker.trajectory]
-            self._paint_trajectory(frame, points, None, self.tracker.stop_position)
+            stop = self.tracker.stop_position
+            # 42단계: 홀인이면 정지 위치(= 컵 중심)까지 선을 잇고 컵을 강조한다
+            hole_point = stop if self._holed_cup() is not None else None
+            self._paint_trajectory(frame, points, None, stop, hole_point)
 
         if result.candidates is not None:
             # 디버그 표시를 켰을 때만: 이번 프레임의 검색 영역(24단계)과 덩어리 정보,
@@ -1897,7 +1909,8 @@ class MainWindow(QMainWindow):
             if all(point is not None for point in points):
                 start = pixel_to_view(self.tracker.start_position) if self.tracker.start_position else None
                 stop = pixel_to_view(self.tracker.stop_position) if self.tracker.stop_position else None
-                self._paint_trajectory(view, points, start, stop)
+                hole_point = stop if self._holed_cup() is not None else None  # 42단계: 홀인이면 컵 중심까지
+                self._paint_trajectory(view, points, start, stop, hole_point)
 
         if result.detection is not None:
             ball_mm = calibration.pixel_to_real(result.detection.x, result.detection.y)
@@ -2247,23 +2260,39 @@ class MainWindow(QMainWindow):
         """
         self._update_stats_panel()
 
-    def _paint_trajectory(self, canvas, points: list, start_point: tuple | None, stop_point: tuple | None) -> None:
+    def _paint_trajectory(
+        self, canvas, points: list, start_point: tuple | None, stop_point: tuple | None, hole_point: tuple | None = None
+    ) -> None:
         """그림 위에 시작점(골드 점)·경로(라임 선)·현재 위치(흰 점)·정지 위치(골드 링)를 그린다.
 
-        points/start_point/stop_point는 이미 그 그림의 좌표계로 바꾼 값이어야 한다
+        points/start_point/stop_point/hole_point는 이미 그 그림의 좌표계로 바꾼 값이어야 한다
         (카메라 보기는 처리 프레임 픽셀 그대로, 전체 보기는 mm를 출력 화면 좌표로 바꾼 값).
         start_point가 None이면 시작점은 그리지 않는다.
+        42단계:
+          - 흰 '현재 위치' 점은 추적 중(TRACKING)에만 그린다. 예전에는 끝난 뒤에도 마지막으로 본 자리
+            (홀인이면 컵 옆)에 남아서 "컵에 들어갔는데 옆에 공 점이 남아 있다"로 보였다.
+          - hole_point(홀인이면 들어간 컵 중심): 마지막 점에서 컵 중심까지 선을 이어 그리고, 정지 링은 그리지 않는다
+            (컵은 _draw_hole_markers가 골드로 채워 강조한다).
         """
         if start_point is not None:
             cv2.circle(canvas, start_point, TRAJECTORY_START_RADIUS, START_POINT_COLOR_BGR, -1)
 
         self._draw_trajectory_segments(canvas, points)
 
-        if points:
+        if hole_point is not None and points:
+            self._draw_polyline(canvas, [points[-1], hole_point])
+
+        if points and self.tracker.state == TrackerState.TRACKING:
             cv2.circle(canvas, points[-1], TRAJECTORY_CURRENT_RADIUS, TRAJECTORY_CURRENT_COLOR_BGR, -1)
 
-        if stop_point is not None:
+        if stop_point is not None and hole_point is None:
             cv2.circle(canvas, stop_point, TRAJECTORY_STOP_RADIUS, START_POINT_COLOR_BGR, TRAJECTORY_STOP_THICKNESS)
+
+    def _holed_cup(self) -> int | None:
+        """42단계: 방금 끝난 퍼팅이 홀인이면 그 컵 번호 (화면에 강조할 컵). 추적 중이면 None."""
+        if self.tracker.state == TrackerState.TRACKING:
+            return None
+        return self.tracker.finish_hole
 
     def _draw_trajectory_segments(self, canvas, points: list) -> None:
         """points(캔버스 좌표계, 픽셀 그대로거나 mm 변환됨)를 선으로 잇는다.

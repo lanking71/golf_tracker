@@ -175,6 +175,7 @@ class Tracker:
         # 25단계: 엔진이 넣어 주는 함수들 (없으면 예전 px 기준 동작)
         # - mm_to_px(point, mm): point(px) 근처에서 매트 위 mm 거리가 몇 px인지. 캘리브레이션이 없으면 None
         # - hole_finder(x, y): (x, y)(px)가 어느 홀컵 근처면 (홀 번호, (컵 중심 x, y) px), 아니면 None
+        #   (42단계: 엔진은 last_velocity_px도 함께 보고 '가던 길이 컵을 지나는지'까지 판단한다)
         self.mm_to_px = None
         self.hole_finder = None
 
@@ -215,6 +216,10 @@ class Tracker:
         # 정지 판정용: 마지막으로 본 원시 검출 좌표와, 그 위치 근처에서
         # 멈춰 있기 시작한(프레임 간 이동이 stop_threshold 미만이 된) 시각
         self._last_raw_position: tuple[int, int] | None = None
+        # 42단계: 마지막으로 본 시각과 그때의 속도(px/초, (vx, vy)). 공이 사라질 때 '가던 길이 컵을 지나는지'
+        # 엔진이 판단하는 데 쓴다 (빠른 공은 컵 바로 옆에서 찍히지 않고 한 장 만에 컵으로 들어간다)
+        self._last_raw_time: float | None = None
+        self.last_velocity_px: tuple[float, float] | None = None
         self._stop_since: float | None = None
         # 이탈 판정용: 공을 못 찾기 시작한 시각
         self._lost_since: float | None = None
@@ -326,6 +331,8 @@ class Tracker:
         self._consecutive_jump_count = 0
         self._last_seen_position = None
         self._last_raw_position = None
+        self._last_raw_time = None
+        self.last_velocity_px = None
         self._stop_since = None
         self._lost_since = None
         self._armed_still_time = None
@@ -445,7 +452,12 @@ class Tracker:
                 # 방금 정지 상태로 들어왔다 -> 타이머 시작
                 self._stop_since = timestamp
 
+        # 42단계: 직전 위치와의 차이로 지금 속도(px/초)를 기억한다 (공이 사라질 때 홀인 판단용)
+        if self._last_raw_position is not None and self._last_raw_time is not None and timestamp > self._last_raw_time:
+            dt = timestamp - self._last_raw_time
+            self.last_velocity_px = ((x - self._last_raw_position[0]) / dt, (y - self._last_raw_position[1]) / dt)
         self._last_raw_position = (x, y)
+        self._last_raw_time = timestamp
 
         if self._stop_since is not None and timestamp - self._stop_since >= self._stop_duration:
             self.stop_position = (x, y)
@@ -521,9 +533,14 @@ class Tracker:
         # 여기서 직접 넣는다.)
         self.trajectory = [TrajectoryPoint(x=reference[0], y=reference[1], timestamp=started_at)]
         self.trajectory += [TrajectoryPoint(x=px, y=py, timestamp=t) for px, py, t in points]
-        last_x, last_y, _t = points[-1]
+        last_x, last_y, last_t = points[-1]
         self._last_seen_position = (last_x, last_y)
         self._last_raw_position = (last_x, last_y)
+        self._last_raw_time = last_t
+        before = self.trajectory[-2]
+        if last_t > before.timestamp:
+            dt = last_t - before.timestamp
+            self.last_velocity_px = ((last_x - before.x) / dt, (last_y - before.y) / dt)
         return True
 
     @property
@@ -563,6 +580,19 @@ class Tracker:
         self.stop_started_at = self._lost_since
         self.finish_hole = None
         return self._finish_with_reason(STOP_REASON)
+
+    def convert_stop_to_hole(self, hole_number: int, center) -> bool:
+        """43단계: 정지로 끝났지만 멈춘 자리가 컵 안이면 홀인으로 바꾼다 (끝 위치는 컵 중심). 바꿨으면 True.
+
+        공이 컵 안에서도 카메라에 보이면(얕은 컵, 카메라 흔들림으로 컵 자리가 조금 어긋남) '사라짐'이 아니라
+        '정지'로 끝나서, 홀컵에 빠졌는데도 컵 위에 공이 남은 것처럼 정지로 표시됐다.
+        """
+        if self.state != TrackerState.FINISHED or self.finish_reason != STOP_REASON:
+            return False
+        self.stop_position = (int(round(center[0])), int(round(center[1])))
+        self.finish_hole = hole_number
+        self.finish_reason = HOLE_REASON
+        return True
 
     def _finish_with_reason(self, reason: str) -> str:
         self.finish_tracking()
