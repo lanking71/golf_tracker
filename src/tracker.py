@@ -149,6 +149,10 @@ class Tracker:
         # 26단계 자동 흐름: 저장된 캘리브레이션이 유효하면 대기(IDLE)에서 바로 READY로 (버튼 없이)
         # 40단계: 앱의 ALIGN이 성공한 직후(CALIBRATING)에도 자동 흐름이면 바로 READY로 (engine._apply_alignment)
         "auto_ready": {TrackerState.IDLE, TrackerState.CALIBRATING},
+        # 41단계: 화면의 '캘리브레이션 완료' 버튼 - 모서리 지정을 끝내고 준비(READY)로
+        # (예전에는 '시작 위치 등록'이 이 역할도 했는데, 37단계에서 시작 구역 지정 모드로 바뀌면서
+        #  캘리브레이션 중에는 누를 수 없게 되어 4점을 찍은 뒤 CALIBRATING에 갇혔다)
+        "finish_calibration": {TrackerState.CALIBRATING},
     }
 
     def __init__(self, settings: dict | None = None, hole_settings: dict | None = None):
@@ -261,6 +265,10 @@ class Tracker:
     def enter_ready(self) -> bool:
         """26단계 자동 흐름: IDLE(또는 앱 ALIGN 직후의 CALIBRATING)에서 바로 READY로 간다 (시작점은 아직 없음)."""
         return self._transition("auto_ready", TrackerState.READY)
+
+    def finish_calibration(self) -> bool:
+        """41단계 '캘리브레이션 완료': CALIBRATING -> READY (시작점은 없음. 자동 흐름이면 공을 놓으면 준비된다)."""
+        return self._transition("finish_calibration", TrackerState.READY)
 
     def register_start_position(self, x: int, y: int, keep_previous: bool = False) -> bool:
         """'시작 위치 등록' 버튼: 검출된 공 좌표를 시작점(원점)으로 저장한다.

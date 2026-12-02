@@ -126,6 +126,13 @@ UNARMED_STILL_MIN_S = 0.2
 TIME_EPSILON_S = 1e-6
 LAUNCH_DIRECTION_MIN_COS = 0.96  # 시작점에서 본 두 위치의 방향 차이가 약 16도 이내 (한 줄로 굴러감)
 LAUNCH_SPEED_RATIO = (0.35, 2.5)  # 출발~첫 위치 속도와 첫~둘째 위치 속도의 비율 범위
+# 41단계: '가짜 출발' 검사 (_check_false_start 설명 참고)
+# 현장 로그: 공은 시작점에 그대로 있는데, 퍼터·발 등 공 색과 비슷한 다른 물체가 한 줄로 움직여서
+# '빠른 출발'·'준비 전에 친 퍼팅'으로 추적이 시작됐다 (점 3~7개짜리 궤적, 시작 원 밖 검출, 잘못된 결과).
+FALSE_START_CHECK_S = 1.5  # 추적이 시작된 뒤 이 시간(초) 동안 시작점에 공이 그대로 있는지 살핀다
+FALSE_START_STILL_MM = 25.0  # 시작점에서 이 거리(mm) 안에 공이 보이면 '공이 아직 그 자리에 있다'
+FALSE_START_AWAY_MM = 60.0  # 그때 추적 중인 물체는 시작점에서 이 거리(mm) 넘게 떨어져 있어야 한다 (다른 물체)
+FALSE_START_FRAMES = 3  # 이만큼 연속한 프레임에서 시작점의 공이 보여야 가짜 출발로 본다 (한 장의 오검출 무시)
 # 31단계: 직접 지정한 홀컵 근처(컵 반경 x 이 값 안)에 있는 자동 고정 물체는 그 컵을 색으로 찾은 것으로 본다
 MANUAL_HOLE_MATCH_RATIO = 1.5
 # 컵에 붙은 공으로 판단하려면 홀인 확인 중 이 횟수(프레임) 이상 그렇게 보여야 한다 (한 프레임 잡음 무시)
@@ -318,6 +325,8 @@ class VisionEngine(QObject):
         self._launch_prev: dict | None = None
         # 34단계: 준비 전(공을 기다리는 중) 가만히 있던 공 {"px": 위치, "since": 처음 본 시각, "seen": 마지막으로 본 시각}
         self._idle_ball: dict | None = None
+        # 41단계: 추적이 시작된 뒤 시작점에 공이 그대로 보인 연속 프레임 수 (가짜 출발 검사)
+        self._false_start_frames = 0
         # 34단계: '공이 시작 구역 원 밖에 있음' 안내를 로그에 한 번만 남기려고 기억
         self._near_miss_logged = False
         # 매트 안에서 인정된 공. '시작 위치 등록'이 이 값을 시작점으로 쓴다.
@@ -541,7 +550,15 @@ class VisionEngine(QObject):
             #  준비 전 퍼팅 잡기가 같은 기억을 쓴다)
             self._armed_seen_at = None
 
-        if finish_reason is not None and self._check_readdress(finish_reason):
+        if (
+            finish_reason is None
+            and not was_armed
+            and self.tracker.state == TrackerState.TRACKING
+            and self._check_false_start(frame, now)
+        ):
+            # 41단계: 공은 시작점에 그대로 있었다 -> 다른 물체를 쫓던 추적을 취소하고 다시 추적 대기(ARMED)
+            pass
+        elif finish_reason is not None and self._check_readdress(finish_reason):
             # 26단계: 퍼팅이 아니라 '자리 고쳐 놓기'였다 -> 결과(RESULT)를 보내지 않고 다시 준비했다
             finish_reason = None
 
@@ -752,6 +769,8 @@ class VisionEngine(QObject):
         frame_size = self.frame_size if self.frame_size is not None else self.calibration.frame_size
         self.calibration.stamp(frame_size, self.preprocessor.undistort_k1, self.preprocessor.lens_signature)
         self.calibration.save()
+        # 41단계: 현장 로그로 캘리브레이션이 실제로 저장됐는지 알 수 있게 남긴다
+        logger.info("캘리브레이션 저장: 모서리 %s, 화면 %s", [list(c) for c in self.calibration.corners], frame_size)
         self.calibration_warning = None
         self._update_calibration_notice()
         # 25단계: 캘리브레이션 직후 고정 물체(컵 등)를 자동으로 모은다. 매트(컵 위치의 mm 좌표)가
@@ -997,12 +1016,16 @@ class VisionEngine(QObject):
           직접 찍기 시작하면 된다 -> CALIBRATION_PROPOSED
           검출에 실패하면 수동 모드 -> CALIBRATION_AUTO_FAILED
         다시 눌러도(이미 CALIBRATING이어도) 항상 새로 시작한다.
+        41단계: 지금 상태에서 캘리브레이션을 시작할 수 없으면(추적 대기·추적 중) 저장된 모서리를 지우지 않는다.
         """
+        if not self.tracker.can("calibrate"):
+            return CALIBRATION_MANUAL
         self.calibration.reset_corners()
         self.calibration_proposal = None
         self.corner_problem = None
         self.calibration_notice = None
-        self.tracker.calibrate()
+        if self.tracker.calibrate():
+            logger.info("캘리브레이션 시작 (화면 버튼) - 매트 모서리 4점을 찍어 주세요")
         if not self.calibration.auto_detect:
             return CALIBRATION_MANUAL
         corners = None
@@ -1014,6 +1037,25 @@ class VisionEngine(QObject):
             return CALIBRATION_AUTO_FAILED
         self.calibration_proposal = [tuple(c) for c in corners]
         return CALIBRATION_PROPOSED
+
+    def finish_calibration(self) -> bool:
+        """41단계: 화면의 '캘리브레이션 완료' - 모서리 지정을 끝내고 준비(READY)로 간다. 끝냈으면 True.
+
+        4점이 저장된(캘리브레이션이 유효한) 상태에서만 된다. 자동 흐름이면 이어서 공을 시작 구역에
+        놓으면 바로 추적 대기(ARMED)가 된다.
+        """
+        if self.tracker.state != TrackerState.CALIBRATING or not self.calibration.is_calibrated():
+            return False
+        self.calibration_proposal = None
+        self.corner_problem = None
+        if not self.tracker.finish_calibration():
+            return False
+        self.search.reset()
+        self.auto.reset()
+        logger.info("캘리브레이션 완료 -> 준비 상태(READY) (모서리 %s)", [list(c) for c in self.calibration.corners])
+        self.auto_changed.emit()
+        self.changed.emit()
+        return True
 
     def accept_calibration_proposal(self) -> bool:
         """'이 모서리로 확정': 자동 검출 제안을 실제 캘리브레이션으로 적용하고 저장한다."""
@@ -1635,6 +1677,10 @@ class VisionEngine(QObject):
             return None
         _score, p_px, c_px, speed = best
         self._launch_prev = None
+        if self._ball_still_at(frame, start):
+            # 41단계: 한 줄로 움직인 물체는 있지만 공은 아직 시작점에 그대로 있다 -> 출발이 아니다 (퍼터·발 등)
+            logger.debug("넓게 찾기: 움직이는 물체가 있지만 공이 시작점에 그대로 있어 출발로 보지 않음")
+            return None
         return {
             "points": [
                 (int(round(p_px[0])), int(round(p_px[1])), previous["t"]),
@@ -1652,6 +1698,101 @@ class VisionEngine(QObject):
         self.search.last_time = now
         self.search.velocity = launch["velocity_px"]
         self.search.lost_frames = 0
+
+    def _ball_still_at(self, frame, point) -> bool:
+        """41단계: point(px) 바로 옆(FALSE_START_STILL_MM 안)에 공으로 보이는 덩어리가 있는지.
+
+        추적 중의 검색 영역은 '공이 갈 곳' 주변이라 시작점의 공은 보통 찾지 않는다.
+        그래서 시작점 둘레의 작은 사각형만 따로 검사한다 (매우 가볍다: 한 변 수십 px).
+        고정 물체 자리(컵 등)와 매트 밖은 공으로 보지 않는다.
+        """
+        if frame is None or self.frame_size is None:
+            return False
+        ball_radius = self._ball_radius_px(*point) or 0.0
+        still_radius = self.calibration.mm_radius_to_px(point, FALSE_START_STILL_MM)
+        if still_radius is None:
+            return False
+        # 덩어리 전체가 들어오도록 공 반경만큼 넉넉하게 잘라 본다
+        roi = _square_roi(point, still_radius + ball_radius * 1.5 + 2, self.frame_size)
+        if roi is None:
+            return False
+        x0, y0, width, height = roi
+        blobs = self.detector.find_blobs(
+            frame[y0 : y0 + height, x0 : x0 + width], lambda bx, by: self._expected_ball_area(bx + x0, by + y0)
+        )
+        for blob in blobs:
+            if not blob.accepted:
+                continue
+            x, y = blob.x + x0, blob.y + y0
+            if math.hypot(x - point[0], y - point[1]) > still_radius:
+                continue
+            if self.static_objects.objects and self._static_filter(x, y, True):
+                continue
+            if self.calibration.filter_outside_mat and not self.calibration.is_inside(x, y):
+                continue
+            return True
+        return False
+
+    def _check_false_start(self, frame, now: float) -> bool:
+        """41단계: 방금 시작된 추적이 '가짜 출발'(공은 그대로 있는데 다른 물체를 쫓는 중)이면 취소한다.
+
+        왜 필요한가 (현장 로그 2026-12-02): 공이 시작점에 가만히 있는데 퍼터 헤드·신발 등 공 색과 비슷한
+        물체가 공을 잠깐 가린 채 한 줄로 움직이면, '빠른 출발을 다시 찾음'·'준비 전에 친 퍼팅'·
+        '시작 위치에서 공이 움직임'으로 추적이 시작됐다. 그 물체는 금방 멈추거나 사라져서
+          - 점 3~7개짜리 궤적(궤적이 거의 안 그려짐), 시작 원 밖의 엉뚱한 검출, 잘못된 결과가 나왔고
+          - 그동안 진짜 공은 추적 대기가 아니어서, 바로 친 진짜 퍼팅을 놓치기도 했다.
+        방법: 추적 시작 뒤 FALSE_START_CHECK_S초 동안, 추적 중인 물체가 시작점에서 FALSE_START_AWAY_MM 넘게
+        떨어져 있는데도 시작점 바로 옆에 공이 FALSE_START_FRAMES장 연속으로 보이면 → 공은 출발하지 않았다.
+        추적을 버리고(RESULT 없음, 앱에는 TRACK CANCEL reason "FALSE_START") 그 자리에서 다시 추적 대기한다.
+        진짜 퍼팅이면 공이 시작점을 떠났으므로 시작점에는 아무것도 보이지 않는다.
+        취소했으면 True.
+        """
+        start = self.tracker.start_position
+        started = self.tracker.tracking_started_at
+        trajectory = self.tracker.trajectory
+        if start is None or started is None or not trajectory or not self.calibration.is_calibrated():
+            self._false_start_frames = 0
+            return False
+        if now - started > FALSE_START_CHECK_S:
+            self._false_start_frames = 0
+            return False
+        last = trajectory[-1]
+        away = self.calibration.mm_radius_to_px(start, FALSE_START_AWAY_MM)
+        if away is None or math.hypot(last.x - start[0], last.y - start[1]) <= away:
+            # 추적 중인 공이 아직 시작점 근처 (느린 퍼팅의 처음 등) -> 그 공을 시작점의 공으로 착각할 수 있어 판단하지 않음
+            self._false_start_frames = 0
+            return False
+        if not self._ball_still_at(frame, start):
+            self._false_start_frames = 0
+            return False
+        self._false_start_frames += 1
+        if self._false_start_frames < FALSE_START_FRAMES:
+            return False
+        self._false_start_frames = 0
+        self._cancel_false_start(start, len(trajectory))
+        return True
+
+    def _cancel_false_start(self, start, point_count: int) -> None:
+        """41단계: 가짜 출발 취소 - 추적을 버리고 같은 시작점에서 다시 추적 대기(ARMED)로 돌아간다."""
+        start_mm = self.calibration.pixel_to_real(*start)
+        logger.info(
+            "가짜 출발로 보고 추적을 취소 - 공은 시작점 %s에 그대로 있습니다 (다른 물체를 쫓던 점 %d개 버림, 결과를 보내지 않습니다)",
+            _mm_text(start_mm),
+            point_count,
+        )
+        self.protocol_handler.on_tracking_cancelled("FALSE_START")
+        self.tracker.stop_tracking()  # TRACKING -> READY (궤적은 다음 줄의 등록이 지운다)
+        self.tracker.register_start_position(*start)
+        self.tracker.start_tracking()
+        self.search.reset()
+        self.auto.reset()
+        self._launch_prev = None
+        self._idle_ball = None
+        self._armed_seen_at = None
+        self._auto_notice = ("공이 그대로 있어 추적을 취소했습니다 (가짜 출발)", self._clock_hint or time.time())
+        self.trajectory_updated.emit()
+        self.auto_changed.emit()
+        self.changed.emit()
 
     def _waiting_for_ball(self) -> bool:
         """자동 흐름이 공이 놓이기를 기다리는 중인지 (시작점 없는 READY, 결과가 나온 FINISHED)."""

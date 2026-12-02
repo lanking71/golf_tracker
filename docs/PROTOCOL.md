@@ -311,6 +311,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | `READY` | 준비(0.5초) 전에 바로 침 | 그 자리부터 추적 | `TRACK START` → … (`INIT` 없음) |
 | `ARMED` | 공이 움직임 | `TRACKING` | `TRACK START` → `STATUS(TRACKING)` … → `TRACK LAUNCH` … |
 | `TRACKING` | 100mm 안 움직이고 1.5초 안에 멈춤 (퍼터로 공 자리 고치기) | 취소, 다시 `ARMED` | `TRACK` `{"event":"CANCEL","reason":"READDRESS"}` (**`RESULT` 없음**) |
+| `TRACKING` | 추적 시작 뒤 1.5초 안에 **공이 시작점에 그대로 보임** (퍼터·발 등 다른 물체를 쫓았음, 엔진 41단계) | 취소, 같은 자리에서 다시 `ARMED` | `TRACK` `{"event":"CANCEL","reason":"FALSE_START"}` (**`RESULT` 없음**) |
 | `TRACKING` | 멈춤 / 홀인 / 매트 밖 | `FINISHED` + 엔진 DB에 자동 저장 | `STATUS(FINISHED)` → `RESULT` |
 | `FINISHED` | 다음 공을 시작 구역에 놓음 | 다음 퍼팅 준비 | `INIT` AUTO → `STATUS(ARMED)` |
 | `ARMED` | 공이 3초 넘게 안 보임 (공을 집어 감) | 시작점 지우고 `READY` | `STATUS(READY)` |
@@ -575,6 +576,13 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 ```
 - 퍼터로 공 자리를 살짝 고친 것. 이 추적의 `RESULT`는 오지 않습니다. 게임은 진행 중 표시를 지우면 됩니다.
 
+```json
+{"cmd":"TRACK","event":"CANCEL","reason":"FALSE_START"}
+```
+- (엔진 41단계) **가짜 출발**: 공은 시작점에 그대로 있는데 퍼터·신발 같은 다른 물체를 공으로 보고 추적을 시작했던 것.
+  이 추적의 `RESULT`도 오지 않고, 엔진은 같은 자리에서 다시 `ARMED`가 됩니다. 처리 방법은 `READDRESS`와 같습니다.
+- `reason`은 앞으로 늘어날 수 있습니다. 모르는 값이 와도 **`CANCEL`이면 진행 중 표시를 지우면** 됩니다.
+
 ### 11-7. RESULT: 결과
 ```json
 {"cmd":"RESULT","reason":"HOLE_IN","hole":3,"ts":1764563514001,
@@ -812,7 +820,7 @@ Future<void> main() async {
       case 'TRACK':
         if (m['event'] == 'START') print('추적 시작');
         if (m['event'] == 'LAUNCH') print('출발 ${m['speed']}mm/s, ${m['angle']}도');
-        if (m['event'] == 'CANCEL') print('퍼팅 취소 (자리 고치기)');
+        if (m['event'] == 'CANCEL') print('퍼팅 취소 (${m['reason']})'); // READDRESS / FALSE_START
       case 'STATUS': // x, y는 null일 수 있음
         if (m['state'] == 'TRACKING') print('공 x=${m['x']} y=${m['y']}');
       case 'RESULT':
@@ -911,6 +919,7 @@ Future<void> main() async {
 | 엔진 35단계 (2.6 그대로) | 등록된 여러 색 공을 함께 인식 |
 | 엔진 39단계 (2.6 그대로) | 공을 기다릴 때 **시작 구역 원 안의 공만** 검출, 시작 구역이 없으면 찾지 않음 |
 | **2.7** (엔진 40단계) | `LAYOUT` 명령·`LAYOUT CHANGED` 알림, `HELLO.calibration`(캘리브레이션 좌표), `HELLO.holes`가 엔진 켠 직후에도 들어 있음, 자동 흐름에서 `ALIGN` 뒤 바로 `READY`(버그 수정) |
+| 엔진 41단계 (2.7 그대로) | `TRACK CANCEL`의 `reason`에 `FALSE_START`(가짜 출발) 추가 - 공이 그대로 있는데 다른 물체를 쫓던 추적은 `RESULT` 없이 취소 |
 
 ### 17-2. 초기 손그림 규격과의 대응
 | 손그림 (앱 → 엔진) | JSON | 손그림 (엔진 → 앱) | JSON |

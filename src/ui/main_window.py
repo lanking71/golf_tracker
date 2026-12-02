@@ -238,6 +238,8 @@ OUTSIDE_MAT_DETECTION_COLOR_BGR = (0, 100, 255)  # 주황빛 빨강
 
 # '저장' 버튼 관련 안내 문구
 SAVE_NEEDS_CALIBRATION_MESSAGE = "캘리브레이션이 필요합니다"
+# 41단계: 캘리브레이션 중 4점을 다 찍은 뒤 보이는 '끝내기' 버튼 글자
+CALIBRATION_DONE_TEXT = "캘리브레이션 완료"
 SAVE_NO_TRAJECTORY_MESSAGE = "저장할 궤적이 없습니다"
 SAVE_SUCCESS_MESSAGE = "저장 완료"
 
@@ -627,6 +629,8 @@ class MainWindow(QMainWindow):
             ("이 모서리로 확정", self._accept_proposal),
             ("직접 지정", self._reject_proposal),
             ("다시 지정", self._restart_calibration),
+            # 41단계: 4점을 다 찍은 뒤 모서리 지정을 끝내는 버튼 (예전에는 빠져나갈 버튼이 없어 CALIBRATING에 갇혔다)
+            (CALIBRATION_DONE_TEXT, self._finish_calibration),
         ):
             button = QPushButton(name)
             button.clicked.connect(lambda _checked=False, h=handler: h())
@@ -634,6 +638,7 @@ class MainWindow(QMainWindow):
             layout.addWidget(button)
             self._calibration_buttons[name] = button
         self._calibration_buttons["이 모서리로 확정"].setObjectName("primary")
+        self._calibration_buttons[CALIBRATION_DONE_TEXT].setObjectName("primary")
 
         # 31·37단계: 홀컵을 마우스로 직접 지정 (누르면 지정 모드 -> '적용'으로 저장 / '취소')
         # (37단계: '고정 물체 다시 찾기' 버튼은 빼고 설정 메뉴의 고급 항목으로 옮겼다)
@@ -814,6 +819,11 @@ class MainWindow(QMainWindow):
         if not self.calibration.is_calibrated():
             self._show_temporary_status("캘리브레이션을 먼저 해 주세요 (위치는 매트 mm로 저장합니다)")
             return False
+        if self.tracker.state == TrackerState.CALIBRATING:
+            # 41단계: 4점이 저장된 캘리브레이션 중이면 캘리브레이션을 끝내고 이어서 지정 모드로 들어간다
+            # (안내 띠가 '다음 단계'를 알려 줘도 눌리지 않아 막혀 있던 문제)
+            self.engine.finish_calibration()
+            self._after_calibration_edit()
         if self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING, TrackerState.CALIBRATING):
             self._show_temporary_status("퍼팅 준비·추적·캘리브레이션 중에는 할 수 없습니다")
             return False
@@ -1159,12 +1169,23 @@ class MainWindow(QMainWindow):
         """'다시 지정': 찍은 점을 모두 지우고 처음부터 (캘리브레이션 버튼과 같음)."""
         self._on_button_clicked("캘리브레이션")
 
+    def _finish_calibration(self) -> None:
+        """41단계 '캘리브레이션 완료': 모서리 지정을 끝내고 준비 상태(READY)로 간다."""
+        self._drag_index = None
+        self._drag_point = None
+        if self.engine.finish_calibration():
+            self._show_temporary_status("캘리브레이션 완료 - 공을 시작 구역에 놓으세요")
+        self._after_calibration_edit()
+        self._update_button_states()
+
     def _after_calibration_edit(self) -> None:
         """모서리를 찍거나 고친 뒤 상태 배지·안내 띠·경고 띠·궤적 패널을 다시 맞춘다."""
         self._update_status_badge()
         self._update_calibration_guide()
         self._update_warning_label()
         self._refresh_trajectory_view()
+        # 41단계: 4점이 저장되면 '시작 위치 등록'·'홀컵 지정'이 바로 눌리도록 버튼 상태도 맞춘다
+        self._update_button_states()
 
     def _update_calibration_guide(self) -> None:
         """캘리브레이션 안내 띠와 보조 버튼(확정/직접 지정/다시 지정)을 지금 상태에 맞게 보여준다."""
@@ -1173,6 +1194,10 @@ class MainWindow(QMainWindow):
         self._calibration_buttons["이 모서리로 확정"].setVisible(has_proposal)
         self._calibration_buttons["직접 지정"].setVisible(has_proposal)
         self._calibration_buttons["다시 지정"].setVisible(calibrating)
+        # 41단계: 4점이 저장돼 캘리브레이션이 유효할 때만 '캘리브레이션 완료'를 보여준다
+        self._calibration_buttons[CALIBRATION_DONE_TEXT].setVisible(
+            calibrating and not has_proposal and self.calibration.is_calibrated()
+        )
         if self._pick_mode:
             # 색 추출 모드 안내가 캘리브레이션 안내보다 먼저다
             if self.guide_label.text() != COLOR_PICK_GUIDE_TEXT:
@@ -1222,7 +1247,7 @@ class MainWindow(QMainWindow):
         else:
             text = (
                 "4점 완료·저장됨 - 점을 드래그해 미세 조정할 수 있습니다 · 오른쪽 클릭: 마지막 점 취소 · "
-                "다음 단계: '시작 위치 등록'"
+                f"다 됐으면 오른쪽 '{CALIBRATION_DONE_TEXT}'"
             )
         problem = self.engine.corner_problem
         if problem:
@@ -1352,7 +1377,9 @@ class MainWindow(QMainWindow):
     def _update_button_states(self) -> None:
         """현재 상태에서 허용되지 않는 버튼은 비활성화한다."""
         editing = self._edit_mode is not None
-        busy = self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING, TrackerState.CALIBRATING)
+        # 41단계: 캘리브레이션 중이라도 4점이 저장됐으면(is_calibrated) 시작 구역·홀컵 지정을 누를 수 있다
+        # (누르면 캘리브레이션을 끝내고 지정 모드로 들어간다 - _can_start_edit)
+        busy = self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING)
         for name, button in self._buttons.items():
             if editing:
                 button.setEnabled(False)  # 37단계: 지정 모드 중에는 '적용'·'취소'만
