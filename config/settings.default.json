@@ -186,17 +186,22 @@
         "rate": 0.0,
         "events": {
             "ready": true,
-            "tracking": true,
-            "result": true
+            "tracking": false,
+            "result": false
         },
         "texts": {
-            "ready": "공이 준비되었습니다. 퍼팅하세요.",
+            "ready": "Ready",
             "tracking": "볼 추적을 합니다.",
             "hole": "홀인! {hole}번 홀입니다.",
             "stop": "정지. 거리 {distance}미터.",
             "lost": "공이 매트 밖으로 나갔습니다.",
-            "voice_on": "음성 안내를 켰습니다.",
-            "test": "음성 안내 시험입니다. 공이 준비되었습니다."
+            "voice_on": "Ready",
+            "test": "Ready"
+        },
+        "sounds": {
+            "ready": "assets/voice/ready.wav",
+            "voice_on": "assets/voice/ready.wav",
+            "test": "assets/voice/ready.wav"
         }
     }
 }

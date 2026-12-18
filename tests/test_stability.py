@@ -208,6 +208,14 @@ class StatsLogTests(StabilityTestCase):
         self.assertEqual(again["frames"], 0)
         self.assertEqual(again["avg_ms"], 0.0)
 
+    def test_idle_summary_is_not_repeated_at_info(self):
+        """44단계: 한가할 때(추적 대기·추적 중 아님)는 5분 안에 다시 남기는 요약을 DEBUG로 낮춘다 (로그가 밀려 지워지지 않게)."""
+        self.step()
+        with self.assertLogs("engine", level="DEBUG") as logs:
+            self.engine.log_stats()
+            self.engine.log_stats()
+        self.assertEqual([r.levelname for r in logs.records], ["INFO", "DEBUG"])
+
     def test_summary_without_frames(self):
         self.camera.available = False
         self.step()

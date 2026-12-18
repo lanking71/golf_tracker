@@ -5,7 +5,7 @@
 나중에 볼 수 있어야 한다. exe로 묶으면 콘솔 창도 없으므로 파일 로그가 유일한 단서가 된다.
 
 - 파일: logs/engine.log (exe 옆 / 개발 중엔 프로젝트 루트). 1MB가 넘으면 engine.log.1 ...
-  로 넘기고 최대 3개까지만 보관해서 디스크가 가득 차지 않는다.
+  로 넘기고 최대 10개까지만 보관해서 디스크가 가득 차지 않는다.
 - 콘솔: 표준 출력(stdout)에 같은 내용을 한 줄씩 바로바로 출력한다 (메인 컨트롤이 엔진의
   출력을 읽을 수 있다). 콘솔이 없는 exe(stdout을 임시 버퍼로 대신한 경우)는 생략한다.
 
@@ -27,7 +27,7 @@ from src.paths import BASE_DIR
 
 DEFAULT_LEVEL = "INFO"
 DEFAULT_MAX_BYTES = 1024 * 1024
-DEFAULT_BACKUP_COUNT = 3
+DEFAULT_BACKUP_COUNT = 10  # 44단계: 3 -> 10 (현장에서 하루치 퍼팅 기록이 남도록, 최대 약 11MB)
 DEFAULT_LOG_PATH = BASE_DIR / "logs" / "engine.log"
 
 LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"

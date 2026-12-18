@@ -19,9 +19,9 @@
   담아준다 - 그래서 PySide6.QtCore/QtGui/QtWidgets만 hiddenimports에
   명시적으로 적어 안전판을 둔다.
 - 이 프로그램이 전혀 쓰지 않는 PySide6 하위 모듈(QtWebEngine,
-  QtQml/Quick, QtMultimedia 등 - 용량이 특히 큰 것들)은 excludes로
+  QtQml/Quick 등 - 용량이 특히 큰 것들)은 excludes로
   빼서 exe 용량과 빌드 시간을 줄인다. (쓰는 것: QtCore/QtGui/QtWidgets,
-  QtNetwork(통신), QtTextToSpeech(38단계 음성 안내))
+  QtNetwork(통신), QtTextToSpeech(38단계 음성 안내), QtMultimedia(44단계 'Ready' 음성 파일 재생))
 - config/settings.default.json(기본값, 25단계부터 git이 관리하는 파일)·
   settings.md를 exe 안에 함께 담는다(datas). exe 옆에 config/settings.json이
   없으면 기본값을 딱 한 번 복사해서 꺼내놓고(src/config.py의
@@ -60,6 +60,8 @@ a = Analysis(
         # 없을 때만 이걸 복사해서 꺼내놓고, 빠진 키를 채울 때도 이 파일을 읽는다.
         (os.path.join(ROOT_DIR, 'config', 'settings.default.json'), 'config'),
         (os.path.join(ROOT_DIR, 'config', 'settings.md'), 'config'),
+        # 44단계: 'Ready' 안내 음성 (tools/make_voice.py로 ElevenLabs에서 한 번 만들어 둔 파일)
+        (os.path.join(ROOT_DIR, 'assets', 'voice', 'ready.wav'), os.path.join('assets', 'voice')),
     ],
     hiddenimports=[
         'PySide6.QtCore',
@@ -67,6 +69,7 @@ a = Analysis(
         'PySide6.QtWidgets',
         'PySide6.QtNetwork',  # 통신 서버 (src/protocol_server.py)
         'PySide6.QtTextToSpeech',  # 38단계: 음성 안내 (src/voice.py) - Windows 음성(sapi) 플러그인도 함께 담긴다
+        'PySide6.QtMultimedia',  # 44단계: 'Ready' 음성 파일 재생 (QSoundEffect)
     ],
     hookspath=[],
     hooksconfig={},
@@ -82,7 +85,7 @@ a = Analysis(
         'PySide6.QtQuick3D',
         'PySide6.QtQuickWidgets',
         'PySide6.QtQuickControls2',
-        'PySide6.QtMultimedia',
+        # 44단계: QtMultimedia는 빼면 안 된다 ('Ready' 음성 파일을 QSoundEffect로 재생). 화면용 위젯만 뺀다
         'PySide6.QtMultimediaWidgets',
         # 28단계 수정: QtNetwork는 빼면 안 된다 (17단계부터 통신 서버 src/protocol_server.py가 QTcpServer를 쓴다.
         # 예전 exe는 이 줄 때문에 실행하자마자 'No module named PySide6.QtNetwork'로 꺼졌다).

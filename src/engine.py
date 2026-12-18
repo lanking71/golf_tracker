@@ -84,7 +84,7 @@ from src.protocol_handler import ProtocolHandler
 from src.protocol_server import ProtocolServer
 from src.stats import compute_trajectory_stats
 from src.storage import Storage
-from src.tracker import HOLE_REASON, STOP_REASON, Tracker, TrackerState, TrajectoryPoint
+from src.tracker import HOLE_REASON, LOST_REASON, STOP_REASON, Tracker, TrackerState, TrajectoryPoint
 
 logger = logging.getLogger("engine")
 
@@ -97,6 +97,10 @@ CAMERA_RETRY_INTERVAL_S = 1.0
 ERROR_LOG_INTERVAL_S = 5.0
 # 상태 요약(FPS·처리 시간)을 로그에 남기는 기본 간격(초). 0이면 남기지 않는다.
 DEFAULT_STATS_INTERVAL_S = 10
+# 44단계: 한가할 때(추적 대기·추적 중이 아니고 카메라도 정상)는 상태 요약을 이 간격(초)마다만 INFO로 남긴다
+# (그 사이 요약은 DEBUG). 현장 로그(2026-12-14): 밤새 10초마다 쌓인 요약이 1MB x 4개 파일을 다 채워서
+# 낮에 있었던 퍼팅 기록(추적 시작·가짜 출발·다른 공 맞힘 등)이 모두 밀려 지워졌다.
+IDLE_STATS_LOG_S = 300
 
 # 25단계: 홀인 판정 기본값 (config/settings.json의 "hole" 항목에 값이 없을 때)
 DEFAULT_HOLE_SETTINGS = {
@@ -136,6 +140,12 @@ PARKED_START_CLEAR_MM = 150.0  # 시작점(지금 칠 공) 둘레 이 거리(mm)
 PARKED_MARGIN_MM = 5.0  # 기억한 공 자리 = 그 공 중심에서 '공 반경 + 이 값'(mm) 안
 # 43단계: 다른 공을 맞혔는지 보는 거리 - 추적 중인 공이 기억한 공에서 '공 지름 + 이 값(mm) + 0.15초 동안 갈 거리' 안
 COLLISION_NEAR_MM = 40.0  # (다른 공이 실제로 제자리를 떠났는지도 함께 보므로 넉넉해도 된다)
+# 44단계: 맞은 공 따라가기 보강 (_follow_struck 설명 참고)
+# 현장: 부딪치는 순간 두 공이 한 덩어리로 붙어 보여 맞은 공을 몇 장 못 찾으면, 예전에는 3장 뒤 속도를 0으로 만들어
+# 굴러가는 맞은 공을 놓쳤다 -> 추적이 맞은 공으로 넘어가 '부딪친 궤적'이 그려졌다.
+STRUCK_MISS_DECAY = 0.85  # 맞은 공을 못 찾은 프레임마다 예상 속도에 곱한다 (매트 마찰로 서서히 느려진다고 봄)
+STRUCK_UNCERTAINTY_RATIO = 0.5  # 마지막으로 본 뒤 '속도 x 지난 시간 x 이 값'만큼 맞은 공 자리를 넓게 본다
+STRUCK_VELOCITY_SMOOTHING = 0.6  # 맞은 공 속도를 새로 잴 때 새 값의 비율 (좌표 흔들림에 속도가 튀지 않게)
 # 41단계: '가짜 출발' 검사 (_check_false_start 설명 참고)
 # 현장 로그: 공은 시작점에 그대로 있는데, 퍼터·발 등 공 색과 비슷한 다른 물체가 한 줄로 움직여서
 # '빠른 출발'·'준비 전에 친 퍼팅'으로 추적이 시작됐다 (점 3~7개짜리 궤적, 시작 원 밖 검출, 잘못된 결과).
@@ -143,6 +153,11 @@ FALSE_START_CHECK_S = 1.5  # 추적이 시작된 뒤 이 시간(초) 동안 시�
 FALSE_START_STILL_MM = 25.0  # 시작점에서 이 거리(mm) 안에 공이 보이면 '공이 아직 그 자리에 있다'
 FALSE_START_AWAY_MM = 60.0  # 그때 추적 중인 물체는 시작점에서 이 거리(mm) 넘게 떨어져 있어야 한다 (다른 물체)
 FALSE_START_FRAMES = 3  # 이만큼 연속한 프레임에서 시작점의 공이 보여야 가짜 출발로 본다 (한 장의 오검출 무시)
+# 44단계: 퍼터가 공 앞뒤로 왔다 갔다 하면, 공을 가린 퍼터를 보고 추적이 시작된 뒤 시작점에 그대로 있는 공을
+# '추적 중인 공'으로 계속 잡았다 (예전 검사는 추적 물체가 시작점에서 60mm 넘게 떨어져 있을 때만 봤다).
+# 추적 중인 공이 '추적 시작 거리 x 이 값' 안(= 시작점 바로 그 자리)에서 FALSE_START_FRAMES번 보이면 가짜 출발이다.
+# 진짜 퍼팅한 공은 시작점을 떠난 뒤 그 자리로 되돌아오지 않는다.
+FALSE_START_HOME_RATIO = 0.5
 # 31단계: 직접 지정한 홀컵 근처(컵 반경 x 이 값 안)에 있는 자동 고정 물체는 그 컵을 색으로 찾은 것으로 본다
 MANUAL_HOLE_MATCH_RATIO = 1.5
 # 컵에 붙은 공으로 판단하려면 홀인 확인 중 이 횟수(프레임) 이상 그렇게 보여야 한다 (한 프레임 잡음 무시)
@@ -337,11 +352,14 @@ class VisionEngine(QObject):
         self._idle_ball: dict | None = None
         # 41단계: 추적이 시작된 뒤 시작점에 공이 그대로 보인 연속 프레임 수 (가짜 출발 검사)
         self._false_start_frames = 0
+        # 44단계: 이번 추적에서 '추적 중인 공'이 시작점 바로 그 자리에서 보인 횟수 {"started": 추적 시작 시각, "count": 횟수}
+        self._home_frames: dict | None = None
         # 42단계: 매트 위에 가만히 있는 다른 공들의 위치(px)와 마지막으로 살펴본 시각.
         # 추적 중에는 이 자리의 후보를 공으로 보지 않는다 (궤적이 다른 공으로 넘어가지 않게)
         self._parked_balls: list[tuple[float, float]] = []
         self._parked_scan_at: float | None = None
         # 43단계: 추적 중 다른 공을 맞혔으면 그 공을 따로 따라간다 {"pos": 지금 위치 px, "vel": 속도 px/초, "t": 시각, "missed": 못 찾은 횟수}
+        # 44단계: + "seen_t": 실제로 마지막 본 시각, "margin": 그 자리로 보는 반경(px, 못 찾을수록 넓어진다)
         self._struck: dict | None = None
         # 34단계: '공이 시작 구역 원 밖에 있음' 안내를 로그에 한 번만 남기려고 기억
         self._near_miss_logged = False
@@ -583,6 +601,10 @@ class VisionEngine(QObject):
             pass
         elif finish_reason is not None and self._check_readdress(finish_reason):
             # 26단계: 퍼팅이 아니라 '자리 고쳐 놓기'였다 -> 결과(RESULT)를 보내지 않고 다시 준비했다
+            finish_reason = None
+        elif finish_reason in (STOP_REASON, LOST_REASON) and self._check_ended_at_start(finish_reason):
+            # 44단계: 시작점 바로 그 자리에서 멈췄거나 사라졌다 = 공은 출발하지 않았다 (퍼터가 왔다 갔다 함·퍼터가 공을 가림)
+            # -> 결과 없이 다시 추적 대기
             finish_reason = None
 
         if was_armed and self.tracker.state == TrackerState.TRACKING:
@@ -998,7 +1020,17 @@ class VisionEngine(QObject):
             summary["dropped"] = camera_stats["dropped"]
             camera_text = f" (카메라 FPS {summary['camera_fps']:.1f}, 놓친 사진 {summary['dropped']}장)"
         frame_text = f"{self.frame_size[0]}x{self.frame_size[1]}" if self.frame_size else "-"
-        logger.info(
+        # 44단계: 한가할 때는 IDLE_STATS_LOG_S초마다만 INFO로 남긴다 (퍼팅 기록이 로그 파일에서 밀려나지 않게)
+        busy = self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING) or not self.camera_ok
+        clock = time.monotonic()
+        last_info = getattr(self, "_stats_info_at", None)
+        if busy or last_info is None or clock - last_info >= IDLE_STATS_LOG_S:
+            level = logging.INFO
+            self._stats_info_at = clock
+        else:
+            level = logging.DEBUG
+        logger.log(
+            level,
             "상태 요약 - FPS %.1f%s, 처리 시간(프레임을 받은 뒤 전처리~전송) 평균 %.1fms 최대 %.1fms "
             "(그중 전처리 평균 %.1fms, 공 검출 평균 %.1fms, 검색 영역 평균 화면의 %.0f%%%s), "
             "처리 프레임 %s (scale %.2f, %s), "
@@ -1791,6 +1823,11 @@ class VisionEngine(QObject):
         if start is None or started is None or not trajectory or not self.calibration.is_calibrated():
             self._false_start_frames = 0
             return False
+        if self._tracked_ball_at_home(start, started):
+            # 44단계: 추적 중인 '공'이 시작점 바로 그 자리에 있다 -> 시작점의 공을 보고 있는 것 (퍼터가 왔다 갔다 함)
+            self._false_start_frames = 0
+            self._cancel_false_start(start, len(trajectory))
+            return True
         if now - started > FALSE_START_CHECK_S:
             self._false_start_frames = 0
             return False
@@ -1810,8 +1847,61 @@ class VisionEngine(QObject):
         self._cancel_false_start(start, len(trajectory))
         return True
 
-    def _cancel_false_start(self, start, point_count: int) -> None:
-        """41단계: 가짜 출발 취소 - 추적을 버리고 같은 시작점에서 다시 추적 대기(ARMED)로 돌아간다."""
+    def _tracked_ball_at_home(self, start, started: float) -> bool:
+        """44단계: 이번 프레임에 추적 중인 공이 시작점 바로 그 자리에 보였는지 세고, FALSE_START_FRAMES번이 되면 True.
+
+        현장: 퍼터가 공 앞뒤로 왔다 갔다 하면, 퍼터가 공을 가린 순간 공 색의 퍼터 덩어리가 시작점에서 조금
+        떨어진 곳에 보여 추적이 시작됐다. 그 뒤 퍼터가 비키면 시작점에 그대로 있는 진짜 공이 '추적 중인 공'으로 잡혀서
+        궤적이 시작점과 퍼터 사이를 왔다 갔다 하다가 시작점에서 '정지'로 끝나고 결과가 나갔다.
+        예전 검사(_check_false_start)는 추적 중인 물체가 시작점에서 60mm 넘게 떨어져 있을 때만 봐서 이 경우를 못 잡았다.
+
+        판단: 추적이 시작될 때 공은 이미 시작점에서 '추적 시작 거리'(arm_move_distance_mm) 넘게 움직였다. 진짜로 굴러간
+        공은 그 자리로 되돌아오지 않으므로, 추적 중에 '추적 시작 거리의 절반' 안(시작점 바로 그 자리)에서 공이 보이면
+        그건 시작점에 가만히 있는 공이다. 한 장짜리 오검출을 무시하려고 이번 추적에서 FALSE_START_FRAMES번
+        (연속이 아니어도 된다 - 퍼터가 사이사이 공을 가리므로) 보였을 때만 True.
+        """
+        if self._home_frames is None or self._home_frames["started"] != started:
+            self._home_frames = {"started": started, "count": 0}  # 새 추적 -> 처음부터 센다
+        detection = self.last_detection
+        if detection is None:
+            return False
+        home = self.tracker.arm_move_threshold(start) * FALSE_START_HOME_RATIO
+        if math.hypot(detection.x - start[0], detection.y - start[1]) > home:
+            return False
+        self._home_frames["count"] += 1
+        return self._home_frames["count"] >= FALSE_START_FRAMES
+
+    def _check_ended_at_start(self, reason: str) -> bool:
+        """44단계: 방금 끝난 추적이 시작점 바로 그 자리(FALSE_START_STILL_MM 안)에서 끝났으면 퍼팅이 아니다.
+
+        - 정지: 퍼터가 오래 왔다 갔다 해서 _tracked_ball_at_home으로 못 걸러도, 결과는 '시작점에서 정지'다.
+        - 화면 이탈: 퍼터가 공에 붙어 멈추면 둘이 한 덩어리로 보여 공이 시작점에서 '사라진' 것처럼 보인다.
+        어느 쪽이든 공은 시작점을 떠나지 않았으므로 결과를 보내지 않고 다시 추적 대기한다 (가짜 출발과 같은 처리).
+        (진짜 퍼팅은 시작점에서 '추적 시작 거리' 넘게 움직인 뒤라 시작점 그 자리에서 끝나지 않는다.
+         자동 흐름의 '자리 고쳐 놓기'가 먼저 판단한다 - 그쪽에서 걸러지면 여기까지 오지 않는다)
+        취소했으면 True.
+        """
+        start = self.tracker.start_position
+        end = self.tracker.stop_position if reason == STOP_REASON else self.tracker.last_seen_position
+        if start is None or end is None or not self.calibration.is_calibrated():
+            return False
+        still = self.calibration.mm_radius_to_px(start, FALSE_START_STILL_MM)
+        if still is None:
+            return False
+        # 공 반경과 비교해 큰 쪽을 쓴다: 공 중심이 '처음 공이 있던 자리(공 몸통)' 밖으로 나가지 못했다는 뜻
+        still = max(still, self._ball_radius_px(*start) or 0.0)
+        if math.hypot(end[0] - start[0], end[1] - start[1]) > still:
+            return False
+        # 정지: 멈춘 자리(지금 공이 있는 곳, 시작점과 몇 mm 차이)에서 다시 대기. 이탈: 원래 시작점에서 다시 대기
+        rearm_at = end if reason == STOP_REASON else None
+        self._cancel_false_start(start, len(self.tracker.trajectory), rearm_at=rearm_at)
+        return True
+
+    def _cancel_false_start(self, start, point_count: int, rearm_at=None) -> None:
+        """41단계: 가짜 출발 취소 - 추적을 버리고 같은 시작점에서 다시 추적 대기(ARMED)로 돌아간다.
+
+        rearm_at: 다시 대기할 자리(px). 없으면 원래 시작점 (44단계: 시작점에서 '정지'로 끝난 경우는 멈춘 자리).
+        """
         start_mm = self.calibration.pixel_to_real(*start)
         logger.info(
             "가짜 출발로 보고 추적을 취소 - 공은 시작점 %s에 그대로 있습니다 (다른 물체를 쫓던 점 %d개 버림, 결과를 보내지 않습니다)",
@@ -1819,14 +1909,16 @@ class VisionEngine(QObject):
             point_count,
         )
         self.protocol_handler.on_tracking_cancelled("FALSE_START")
-        self.tracker.stop_tracking()  # TRACKING -> READY (궤적은 다음 줄의 등록이 지운다)
-        self.tracker.register_start_position(*start)
+        self.tracker.stop_tracking()  # TRACKING -> READY (궤적은 다음 줄의 등록이 지운다. 이미 FINISHED면 그대로 다음 줄로)
+        rearm = rearm_at if rearm_at is not None else start
+        self.tracker.register_start_position(int(rearm[0]), int(rearm[1]))
         self.tracker.start_tracking()
         self.search.reset()
         self.auto.reset()
         self._launch_prev = None
         self._idle_ball = None
         self._armed_seen_at = None
+        self._home_frames = None
         self._auto_notice = ("공이 그대로 있어 추적을 취소했습니다 (가짜 출발)", self._clock_hint or time.time())
         self.trajectory_updated.emit()
         self.auto_changed.emit()
@@ -1879,10 +1971,25 @@ class VisionEngine(QObject):
                 continue
             if self._ball_still_at(frame, spot):
                 continue  # 그 공은 아직 제자리 -> 부딪치지 않았다 (옆을 지나가는 중)
-            # 맞은 공은 '친 공 -> 맞은 공' 방향으로, 친 공의 속도 정도로 출발한다 (같은 무게의 공)
+            # 맞은 공은 '친 공 -> 맞은 공' 방향(n)으로 출발한다. 같은 무게의 공이므로 친 공 속도 중 n 방향 성분을
+            # 맞은 공이 거의 다 가져간다 (정면 충돌이면 친 공은 그 자리에 서고 맞은 공이 같은 속도로 굴러감).
             ux, uy = (spot[0] - last[0]) / distance, (spot[1] - last[1]) / distance
-            self._struck = {"pos": spot, "vel": (ux * speed, uy * speed), "t": now, "missed": 0}
+            along = velocity[0] * ux + velocity[1] * uy
+            if along <= 0:
+                along = speed  # 속도를 모르거나 방향이 이상하면 예전처럼 친 공 속도로 본다
+            self._struck = {
+                "pos": spot,
+                "vel": (ux * along, uy * along),
+                "t": now,
+                "seen_pos": spot,  # 가만히 있던 자리 = 실제로 본 마지막 위치
+                "seen_t": now,
+                "missed": 0,
+                "margin": None,
+            }
             self._parked_balls = [p for p in self._parked_balls if p != spot]
+            # 44단계: 친 공의 검색 '예상 위치'도 바꾼다. 예전에는 충돌 전 속도로 계속 앞으로 나가서, 바로 그 자리로
+            # 굴러가는 맞은 공을 고르고 궤적이 맞은 공으로 넘어갔다. 친 공에는 n 방향을 뺀 옆 방향 성분만 남는다.
+            self.search.velocity = (velocity[0] - along * ux, velocity[1] - along * uy)
             logger.info(
                 "다른 공을 맞힘 - 맞은 공이 있던 자리 %s. 맞은 공은 따라가지 않고 친 공을 계속 추적합니다",
                 _mm_text(self.calibration.pixel_to_real(*spot)),
@@ -1891,47 +1998,62 @@ class VisionEngine(QObject):
             return
 
     def _follow_struck(self, frame, now: float) -> None:
-        """43단계: 맞은 공의 지금 위치를 찾아 기억한다 (예상 위치 주변에서 가장 가까운 공, 친 공 자리는 뺌)."""
+        """43단계: 맞은 공의 지금 위치를 찾아 기억한다 (예상 위치 주변에서 가장 가까운 공, 친 공 자리는 뺌).
+
+        44단계 보강 (현장: 부딪치는 순간 두 공이 한 덩어리로 붙어 보여 맞은 공을 몇 장 못 찾음):
+          - 못 찾는 동안에도 맞은 공은 계속 굴러간다고 보고 예상 위치를 옮긴다. 속도는 프레임마다
+            STRUCK_MISS_DECAY배로 줄인다 (예전: 3장 뒤 속도 0 -> 굴러가는 맞은 공을 놓쳐서 추적이 그 공으로 넘어감).
+          - 속도는 '실제로 본 위치'끼리만 잰다 (예전: 추측한 위치와 비교해서 속도가 거꾸로 튀기도 했다).
+          - 마지막으로 본 뒤 지난 시간만큼 맞은 공 자리(margin)를 넓게 본다 (_static_filter가 그 안의 후보를 뺀다).
+        """
         struck = self._struck
         dt = max(0.0, now - struck["t"])
         vx, vy = struck["vel"]
+        speed = math.hypot(vx, vy)
         predicted = (struck["pos"][0] + vx * dt, struck["pos"][1] + vy * dt)
         radius_px = self._ball_radius_px(*predicted) or 0.0
         if radius_px <= 0 or self.frame_size is None:
             return
-        search = radius_px * 3.0 + math.hypot(vx, vy) * dt
+        # 못 본 시간이 길수록 예상 위치가 틀릴 수 있다 -> 그만큼 넓게 찾고, 넓게 뺀다
+        uncertainty = speed * max(0.0, now - struck["seen_t"]) * STRUCK_UNCERTAINTY_RATIO
+        search = radius_px * 3.0 + speed * dt + uncertainty
+        margin = (self.calibration.mm_radius_to_px(predicted, PARKED_MARGIN_MM * 2) or 0.0) + uncertainty
         roi = _square_roi(predicted, search, self.frame_size)
-        if roi is None:
-            return
-        x0, y0, width, height = roi
-        blobs = self.detector.find_blobs(
-            frame[y0 : y0 + height, x0 : x0 + width], lambda bx, by: self._expected_ball_area(bx + x0, by + y0)
-        )
-        hitter = self.tracker.trajectory[-1] if self.tracker.trajectory else None
         best = None
-        for blob in blobs:
-            if not blob.accepted:
-                continue
-            x, y = blob.x + x0, blob.y + y0
-            if hitter is not None and math.hypot(x - hitter.x, y - hitter.y) <= radius_px:
-                continue  # 친 공 (지난 프레임 위치) - 맞은 공이 아니다
-            if self.static_objects.objects and self.static_objects.is_static_candidate(x, y, True, radius_px):
-                continue
-            gap = math.hypot(x - predicted[0], y - predicted[1])
-            if gap <= search and (best is None or gap < best[0]):
-                best = (gap, (float(x), float(y)))
+        if roi is not None:
+            x0, y0, width, height = roi
+            blobs = self.detector.find_blobs(
+                frame[y0 : y0 + height, x0 : x0 + width], lambda bx, by: self._expected_ball_area(bx + x0, by + y0)
+            )
+            hitter = self.tracker.last_seen_position
+            for blob in blobs:
+                if not blob.accepted:
+                    continue
+                x, y = blob.x + x0, blob.y + y0
+                if hitter is not None and math.hypot(x - hitter[0], y - hitter[1]) <= radius_px:
+                    continue  # 친 공 (지난 프레임 위치) - 맞은 공이 아니다
+                if self.static_objects.objects and self.static_objects.is_static_candidate(x, y, True, radius_px):
+                    continue
+                gap = math.hypot(x - predicted[0], y - predicted[1])
+                if gap <= search and (best is None or gap < best[0]):
+                    best = (gap, (float(x), float(y)))
         if best is None:
-            # 못 찾음 (가려짐·매트 밖 등): 예상 위치로 옮겨 두고, 여러 번 못 찾으면 그 자리에 멈춘 것으로 본다
+            # 못 찾음 (친 공과 한 덩어리로 붙음·가려짐·흐려짐 등): 계속 굴러간다고 보고 예상 위치로 옮기되 조금씩 느려진다
             struck["missed"] += 1
-            if struck["missed"] <= 3:
-                struck["pos"], struck["t"] = predicted, now
-            else:
-                struck["vel"] = (0.0, 0.0)
+            struck["pos"], struck["t"] = predicted, now
+            struck["vel"] = (vx * STRUCK_MISS_DECAY, vy * STRUCK_MISS_DECAY)
+            struck["margin"] = margin
             return
         position = best[1]
-        if dt > 0:
-            struck["vel"] = ((position[0] - struck["pos"][0]) / dt, (position[1] - struck["pos"][1]) / dt)
+        seen_gap = now - struck["seen_t"]
+        if seen_gap > 0:
+            # 실제로 본 두 위치 사이의 속도 (못 찾은 동안의 평균 속도)
+            measured = ((position[0] - struck["seen_pos"][0]) / seen_gap, (position[1] - struck["seen_pos"][1]) / seen_gap)
+            a = STRUCK_VELOCITY_SMOOTHING
+            struck["vel"] = (a * measured[0] + (1 - a) * vx, a * measured[1] + (1 - a) * vy)
         struck["pos"], struck["t"], struck["missed"] = position, now, 0
+        struck["seen_pos"], struck["seen_t"] = position, now
+        struck["margin"] = self.calibration.mm_radius_to_px(position, PARKED_MARGIN_MM * 2) or 0.0
 
     def _scan_parked_balls(self, frame, now: float) -> None:
         """42단계: 매트 위에 가만히 놓인 다른 공들의 위치를 기억한다.
@@ -2269,9 +2391,11 @@ class VisionEngine(QObject):
             if struck is not None:
                 # 43단계: 따로 따라가는 '맞은 공'의 지금 자리 -> 따라가지 않는다
                 pos = struck["pos"]
-                radius = (self._ball_radius_px(x, y) or 0.0) + (
-                    self.calibration.mm_radius_to_px((x, y), PARKED_MARGIN_MM * 2) or 0.0
-                )
+                # 44단계: 맞은 공을 못 찾는 동안에는 그 자리를 더 넓게 본다 (_follow_struck이 margin을 정한다)
+                margin = struck.get("margin")
+                if margin is None:
+                    margin = self.calibration.mm_radius_to_px((x, y), PARKED_MARGIN_MM * 2) or 0.0
+                radius = (self._ball_radius_px(x, y) or 0.0) + margin
                 if math.hypot(x - pos[0], y - pos[1]) <= radius:
                     return True
         if not self.static_objects.objects:

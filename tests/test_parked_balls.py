@@ -102,3 +102,69 @@ class CollisionTests(ParkedBallTests):
         last = self.engine.tracker.trajectory[-1]
         self.assertLess(abs(last.x - hitter), 12)  # 친 공 자리 (맞은 공은 훨씬 앞)
         self.assertLess(max(p.x for p in self.engine.tracker.trajectory), hitter + 12)
+
+
+class MergedCollisionTests(ParkedBallTests):
+    """44단계: 부딪치는 순간 두 공이 한 덩어리로 붙어 보여도(현장에서는 거의 항상 그렇다) 맞은 공으로 넘어가지 않는다.
+
+    현장 (2026-12-14): 앞서 친 공과 부딪히면 '부딪친 궤적'(맞은 공이 굴러간 길)이 그려졌다.
+    원인: 맞은 공을 몇 장 못 찾으면 3장 뒤 속도를 0으로 만들어 굴러가는 맞은 공을 놓쳤고, 친 공의 검색 예상 위치는
+    충돌 전 속도로 계속 앞으로 나가서 바로 그 자리로 굴러가는 맞은 공을 골랐다.
+    """
+
+    def roll_into_parked(self, step=40):
+        """친 공이 기억한 공 바로 앞까지 굴러온다. 반환: 마지막으로 보인 친 공 x."""
+        x = START[0]
+        while x + step < PARKED[0] - 2 * BALL_RADIUS:
+            x += step
+            self.step(ball=(x, 400))
+        self.assertEqual(self.engine.tracker.state, TrackerState.TRACKING)
+        return x
+
+    def finish_and_check(self, hitter_x):
+        for _ in range(30):
+            self.step()
+        self.assertEqual(self.engine.tracker.state, TrackerState.FINISHED)
+        self.assertLess(max(p.x for p in self.engine.tracker.trajectory), PARKED[0])
+        self.assertLess(abs(self.engine.tracker.stop_position[0] - hitter_x), 6)
+
+    def collide_merged(self, merge_frames, struck_step):
+        contact = PARKED[0] - 2 * BALL_RADIUS + 2  # 두 원이 닿음 -> 한 덩어리 (공 크기가 아니라서 둘 다 안 보임)
+        struck = PARKED[0]
+        with self.assertLogs("engine", level="INFO") as logs:
+            self.roll_into_parked()
+            self.step(ball=(contact, 400))
+            for _ in range(merge_frames - 1):
+                struck += 4
+                self.camera.decoys = [(struck, 400)]
+                self.step(ball=(contact, 400))
+            # 맞은 공은 원래 공이 가던 방향으로 굴러가고, 친 공은 부딪친 자리에 멈춘다
+            for _ in range(12):
+                struck += struck_step
+                self.camera.decoys = [(struck, 400)]
+                self.step(ball=(contact, 400))
+        self.assertTrue(any("다른 공을 맞힘" in line for line in logs.output))
+        self.finish_and_check(contact)
+
+    def test_merged_for_three_frames(self):
+        self.collide_merged(3, 40)
+
+    def test_fast_struck_ball(self):
+        self.collide_merged(2, 60)
+
+    def test_both_hidden_after_contact(self):
+        """부딪친 뒤 두 공이 몇 장 동안 아예 안 보여도(그림자·몸에 가림), 다시 보일 때 친 공을 잡는다."""
+        self.roll_into_parked()
+        contact = PARKED[0] - 2 * BALL_RADIUS - 4
+        self.step(ball=(contact, 400))
+        struck = PARKED[0]
+        self.camera.decoys = []
+        self.camera.ball = None
+        for _ in range(5):
+            struck += 40
+            self.step()
+        for _ in range(10):
+            struck += 40
+            self.camera.decoys = [(struck, 400)]
+            self.step(ball=(contact, 400))
+        self.finish_and_check(contact)
