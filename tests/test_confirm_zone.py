@@ -224,6 +224,36 @@ class ConfirmTests(ConfirmZoneTestCase):
                 self.assertEqual([m["reason"] for m in self.events("RESULT")], ["STOP"])
                 self.assertEqual(len(self.engine.storage.list_results()), saved + 1)
 
+    def test_putt_back_in_zone_does_not_rearm_until_ball_is_replaced(self):
+        """원 밖에 나갔다가 원 안에 돌아와 멈춘 퍼팅: 결과는 1번, 공을 집었다 놓아야 다음 준비가 된다."""
+        self.assertTrue(self.engine.auto.confirm_outside_zone)  # 기본 설정 그대로
+        for end in (ZONE[0] + 80, ZONE[0]):
+            with self.subTest(end=end):
+                self.arm()
+                saved = len(self.engine.storage.list_results())
+                out = [ZONE[0] + d for d in (60, 120, 180, 230, 270, 300, 320, 330)]
+                self.roll_and_stop(out + list(range(int(out[-1]) - 15, int(end), -20)) + [end])
+                self.assertEqual(self.engine.tracker.state, TrackerState.FINISHED)
+                # 공을 건드리지 않고 3초: 그대로 결과 상태, 결과도 더 나가지 않는다
+                self.wait(3.0)
+                self.assertEqual(self.engine.tracker.state, TrackerState.FINISHED)
+                self.assertEqual(self.signals, ["started"])  # '준비' 음성 신호 없음
+                self.assertEqual(self.events("INIT"), [])
+                self.assertEqual([m["event"] for m in self.events("TRACK")], ["START", "LAUNCH"])
+                self.assertEqual([m["reason"] for m in self.events("RESULT")], ["STOP"])
+                self.assertEqual(len(self.finished), 1)
+                self.assertEqual(len(self.engine.storage.list_results()), saved + 1)
+                # 공을 집었다가 다시 놓으면 준비되고, 다음 퍼팅도 정상
+                self.clear()
+                self.camera.ball = None
+                self.wait(0.5)
+                self.camera.ball = self.px(*ZONE)
+                self.wait(0.8)
+                self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
+                self.assertEqual(len(self.events("INIT", "AUTO")), 1)
+                self.assertEqual(self.signals, ["armed"])
+                self.assert_next_putt_works()
+
     def test_putt_before_armed(self):
         """준비 전에 친 퍼팅: 원 밖에서 확정되고 INIT -> START 순서로 알린다."""
         self.arm()

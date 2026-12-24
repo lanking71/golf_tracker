@@ -40,8 +40,8 @@ class AutoFlowAfterDiscardTests(AutoEngineTestCase):
 
     def setUp(self):
         super().setUp()
-        # 원을 작게(140mm) 써서 약 150mm 움직인 공도 '원 밖 = 퍼팅 확정'이 되게 한다 (짧은 궤적 규칙은 확정된 퍼팅에만 쓴다)
-        self.engine.auto.zone_radius_mm = 140
+        # 원을 현장 크기(반경 150mm)로 줄여서 약 158mm 움직인 공도 '원 밖 = 퍼팅 확정'이 되게 한다 (짧은 궤적 규칙은 확정된 퍼팅에만 쓴다)
+        self.engine.auto.zone_radius_mm = 150
         self.register_zone()
         self.wait(1.2)
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
@@ -90,9 +90,7 @@ class AutoFlowAfterDiscardTests(AutoEngineTestCase):
         self.wait(2.0)
         self.assert_discarded()
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
-        # 검색 영역을 자르는 위치에 따라 1px 반올림 차이가 날 수 있다
-        self.assertAlmostEqual(self.engine.tracker.start_position[0], START[0] + 30, delta=1)
-        self.assertEqual(self.engine.tracker.start_position[1], START[1])
+        self.assertEqual(self.engine.tracker.start_position, (START[0] + 30, START[1]))
 
     def test_two_discards_in_a_row(self):
         for _ in range(2):
@@ -125,10 +123,61 @@ class FakeHoleTests(AutoEngineTestCase):
         point = self.engine.calibration.real_to_pixel(x_mm, y_mm)
         return (int(round(point[0])), int(round(point[1])))
 
-    def test_field_fake_hole_is_discarded_and_next_putt_works(self):
+    def assert_next_putt_is_recorded(self, start_mm, gone_s=0.5, new_init=True):
+        """gone_s초 뒤 공을 다시 놓고 진짜로 친다: 준비 -> START -> LAUNCH -> 정지 결과 1번 전송·저장.
+
+        new_init: 새로 준비해서 INIT AUTO가 나가야 하는지. 추적 대기 중에 공이 3초(ball_gone_duration) 안에
+        돌아오면 대기가 풀리지 않으므로 INIT을 다시 보내지 않는다.
+        """
+        self.camera.ball = None
+        self.wait(gone_s)
+        self.sent.clear()
+        self.finished.clear()
+        self.camera.ball = self.px(*start_mm)
+        self.wait(1.2)
+        self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
+        # 오른쪽 아래로 비스듬히 (컵을 지나지 않게) 약 1100mm 굴러가서 멈춘다
+        for i in range(1, 11):
+            self.step(ball=self.px(start_mm[0] + 100 * i, start_mm[1] + 50 * i))
+        self.wait(1.0)
+        self.assertEqual(self.engine.tracker.state, TrackerState.FINISHED)
+        flow = [(m["cmd"], m.get("event") or m.get("reason")) for m in self.sent if m["cmd"] in ("INIT", "TRACK", "RESULT")]
+        init = [("INIT", "AUTO")] if new_init else []
+        self.assertEqual(flow, init + [("TRACK", "START"), ("TRACK", "LAUNCH"), ("RESULT", "STOP")])
+        result = self.events("RESULT")[0]
+        self.assertAlmostEqual(result["start"][0], start_mm[0], delta=8)
+        self.assertAlmostEqual(result["start"][1], start_mm[1], delta=8)
+        self.assertAlmostEqual(result["stop"][0], start_mm[0] + 1000, delta=8)
+        self.assertAlmostEqual(result["stop"][1], start_mm[1] + 500, delta=8)
+        self.assertEqual(self.finished, [STOP_REASON])
+        self.assertEqual(len(self.engine.storage.list_results()), 1)  # 가짜는 저장되지 않고 이 퍼팅만 남는다
+
+    def test_too_fast_hole_is_discarded_and_next_putt_is_recorded(self):
+        """추적까지 시작된 가짜 홀인(점 3개, 6000mm/s)을 버린 뒤에도 자동 흐름이 이어진다."""
+        start_mm = (700.0, 800.0)
+        self.engine.add_manual_hole(1450.0, 800.0)
+        self.engine.set_start_zone(start_mm)
+        self.camera.ball = self.px(*start_mm)
+        self.wait(1.2)
+        self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
+        self.sent.clear()
+        for x in (1000, 1300):
+            self.step(ball=self.px(x, 800))
+        self.camera.ball = None
+        with self.assertLogs("engine", level="INFO") as logs:
+            self.wait(1.0)
+        self.assertTrue(any("짧은 궤적을 버림 (홀인) - 기록된 점 3개" in line for line in logs.output))
+        self.assertEqual([(m["event"], m.get("reason")) for m in self.events("TRACK")][-1], ("CANCEL", "SHORT_TRACK"))
+        self.assertEqual(self.events("RESULT"), [])
+        self.assertEqual(self.engine.storage.list_results(), [])
+        self.assertEqual(self.engine.tracker.state, TrackerState.READY)
+        self.assert_next_putt_is_recorded(start_mm)
+
+    def show_field_fake_hole(self):
+        """추적 대기 중 공을 집어 가고, 놓여 있던 다른 공 두 개를 굴러가는 공으로 착각할 뻔한 장면 (약 1.4초)."""
         self.engine.add_manual_hole(2854.0, 104.0)
         self.engine.set_start_zone((231.0, 793.0))
-        self.camera.ball = start = self.px(231, 793)
+        self.camera.ball = self.px(231, 793)
         self.wait(1.2)
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
         self.sent.clear()
@@ -144,10 +193,27 @@ class FakeHoleTests(AutoEngineTestCase):
         self.assertEqual(self.events("TRACK"), [])
         self.assertEqual(self.events("RESULT"), [])
         self.assertEqual(self.engine.storage.list_results(), [])
-        # 다음 퍼팅은 정상으로 준비된다
-        self.camera.ball = start
-        self.wait(1.2)
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
+
+    def test_field_fake_hole_then_ball_back_within_3s(self):
+        """3초 안에 같은 자리에 다시 놓음: 대기가 이어지고(INIT 없음) 다음 퍼팅이 끝까지 기록된다."""
+        self.show_field_fake_hole()
+        self.assert_next_putt_is_recorded((231.0, 793.0), new_init=False)
+
+    def test_field_fake_hole_then_ball_back_elsewhere_within_3s(self):
+        """3초 안에 원 안의 다른 자리(80mm 옆)에 놓음: 결과의 시작점은 새로 놓은 자리다."""
+        for dx, dy in ((80.0, 0.0), (0.0, -80.0)):
+            with self.subTest(dx=dx, dy=dy):
+                if dy:  # 두 번째 경우는 처음 상태에서 다시 시작한다
+                    self.tearDown()
+                    self.setUp()
+                self.show_field_fake_hole()
+                self.assert_next_putt_is_recorded((231.0 + dx, 793.0 + dy), new_init=False)
+
+    def test_field_fake_hole_then_ball_back_after_3s(self):
+        """3초 넘게 지나 다시 놓음: 대기가 풀렸다가 새로 준비된다(INIT AUTO)."""
+        self.show_field_fake_hole()
+        self.assert_next_putt_is_recorded((231.0, 793.0), gone_s=2.5)
 
 
 class DiscardRuleTests(EngineTestCase):
