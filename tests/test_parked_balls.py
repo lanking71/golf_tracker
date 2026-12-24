@@ -24,7 +24,8 @@ class ParkedBallTests(EngineTestCase):
         self.assertTrue(self.engine.start_tracking())
         self.camera.decoys = [PARKED]  # 매트 위에 가만히 놓인 다른 공
         with self.assertLogs("engine", level="INFO") as logs:
-            self.step(ball=START)
+            for _ in range(25):  # 0.5초마다 매트를 나눠서 보고, 두 번 보여야 기억한다
+                self.step(ball=START)
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
         self.assertTrue(any("다른 공 1개 위치 기억" in line for line in logs.output))
 
@@ -53,10 +54,14 @@ class ParkedBallTests(EngineTestCase):
         self.assertEqual(self.engine.tracker.state, TrackerState.FINISHED)
         self.assertEqual(self.engine.tracker.stop_position[0], touching)
 
-    def test_memory_cleared_after_finish(self):
+    def test_memory_handed_over_after_finish(self):
+        """끝난 뒤에도 놓인 공을 기억하고, 방금 멈춘 공의 자리도 다음 퍼팅으로 넘긴다."""
         self.test_ball_stopping_next_to_other_ball()
         self.step()
-        self.assertEqual(self.engine._parked_balls, [])
+        xs = sorted(x for x, _y in self.engine._parked_balls)
+        self.assertEqual(len(xs), 2)
+        self.assertLess(abs(xs[0] - self.engine.tracker.stop_position[0]), 4)
+        self.assertLess(abs(xs[1] - PARKED[0]), 4)
 
 
 class CollisionTests(ParkedBallTests):

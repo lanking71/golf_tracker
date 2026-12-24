@@ -46,6 +46,7 @@ import math
 import time
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -56,6 +57,7 @@ from src.detector import (
     DEFAULT_DETECTION_SETTINGS,
     MAX_BALL_AREA_SCALE,
     MIN_BALL_AREA_SCALE,
+    REJECT_SIZE,
     BallDetection,
     BallDetector,
     ball_settings,
@@ -64,6 +66,7 @@ from src.detector import (
 )
 from src.lens import FramePreprocessor
 from src.lens_fit import LensFitResult, fit_lens_from_mat
+from src.parked_balls import ParkedBallMemory
 from src.search import EMPTY_ROI, SearchPlan, SearchPlanner, _square_roi
 from src.auto_flow import ACTION_ARM, ACTION_DROP, ACTION_READY, AutoFlow
 from src.static_objects import (
@@ -141,10 +144,27 @@ LAUNCH_SPEED_RATIO = (0.35, 2.5)  # 출발~첫 위치 속도와 첫~둘째 위�
 HOLE_LOOKAHEAD_S = 0.15  # 마지막 속도로 이 시간(초) 동안 갈 길을 본다 (약 16fps에서 2~3장)
 HOLE_PATH_BALL_RATIO = 0.5  # 길이 '컵 반경 + 공 반경 x 이 값' 안을 지나야 컵에 들어간 것으로 본다 (스쳐 지나감 제외)
 # 42단계: 매트 위에 가만히 있는 다른 공 기억 (_scan_parked_balls 설명 참고)
-PARKED_RESCAN_S = 3.0  # 추적 대기(ARMED) 동안 이 간격(초)마다 다시 본다
-PARKED_STALE_S = 10.0  # 준비 없이 바로 친 퍼팅: 기억이 이보다 오래됐으면 추적 시작 때 새로 본다
+PARKED_SCAN_INTERVAL_S = 0.5  # 추적하지 않는 동안 이 간격(초)마다 매트를 한 번 본다
+PARKED_SCAN_PARTS = 8  # 매트를 이만큼 나눠 사진 한 장에 한 조각씩 본다 (처리 시간이 한 장에 몰리지 않게)
+PARKED_FRESH_S = 3.0  # 준비(ARMED)가 됐을 때 마지막으로 본 지 이보다 오래됐으면 바로 한 번 다 본다
+PARKED_CONFIRM_PER_FRAME = 5  # 한 번만 보인 자리를 사진 한 장에 이만큼까지 다시 확인한다
+PARKED_OVERLAP_RATIO = 0.75  # 추적 중인 공을 '공 지름 x 이 값' 안에서 봤으면 그 자리에 다른 공은 있을 수 없다
+PARKED_LOG_AREA_RATIO = (0.35, 2.5)  # 버린 후보를 로그에 남기는 크기 (공 예상 면적의 배수. 잡티·사람은 남기지 않는다)
+PARKED_LOG_MAX = 6  # 로그 한 줄에 적는 최대 위치 수
+PARKED_LOG_REPEAT_S = 600.0  # 같은 자리·같은 이유는 이 시간(초) 동안 한 번만 남긴다
 PARKED_START_CLEAR_MM = 150.0  # 시작점(지금 칠 공) 둘레 이 거리(mm) 안의 공은 기억하지 않는다
 PARKED_MARGIN_MM = 5.0  # 기억한 공 자리 = 그 공 중심에서 '공 반경 + 이 값'(mm) 안
+# 퍼팅 직전 사진과 지금 사진에서 공 둘레의 평균 밝기 차이가 이보다 작으면 '똑같다' (공이 새로 왔으면 차이가 훨씬 크다)
+PRE_PUTT_SAME_LEVEL = 15.0
+# 옆으로 튐 검사 (_check_side_jump 설명 참고)
+SIDE_JUMP_MIN_SPEED_MM_S = 400.0  # 이보다 빠르게 굴러가던 공만 본다
+SIDE_JUMP_MIN_POINTS = 4  # 궤적 점이 이만큼 쌓인 뒤부터 (막 출발한 공은 방향을 아직 모른다)
+SIDE_JUMP_RATIO = 0.3  # 가던 길에서 옆으로 벗어난 거리가 '공 지름'과 '앞으로 간 거리 x 이 값(약 17도)'을 모두 넘으면 튄 것
+REACH_SPEED_RATIO = 1.5  # 굴러가는 공은 '마지막 속도 x 지난 시간 x 이 값 + REACH_MARGIN_MM'보다 멀리 갈 수 없다
+REACH_MARGIN_MM = 120.0  # (공은 느려지기만 하므로 넉넉한 값이다. 속도를 잘못 쟀을 때를 위한 여유)
+SIDE_JUMP_STILL_MM = 8.0  # 이만큼 안 움직였으면 가만히 있는 공
+SIDE_JUMP_STILL_FRAMES = 2  # 미룬 뒤 이만큼 더 가만히 있으면 멈춘 공으로 본다
+SIDE_JUMP_WAIT_S = 0.25  # 튄 후보가 안 보이면 이 시간(초) 뒤 잊는다
 # 43단계: 다른 공을 맞혔는지 보는 거리 - 추적 중인 공이 기억한 공에서 '공 지름 + 이 값(mm) + 0.15초 동안 갈 거리' 안
 COLLISION_NEAR_MM = 40.0  # (다른 공이 실제로 제자리를 떠났는지도 함께 보므로 넉넉해도 된다)
 # 44단계: 맞은 공 따라가기 보강 (_follow_struck 설명 참고)
@@ -367,8 +387,17 @@ class VisionEngine(QObject):
         self._home_frames: dict | None = None
         # 42단계: 매트 위에 가만히 있는 다른 공들의 위치(px)와 마지막으로 살펴본 시각.
         # 추적 중에는 이 자리의 후보를 공으로 보지 않는다 (궤적이 다른 공으로 넘어가지 않게)
-        self._parked_balls: list[tuple[float, float]] = []
-        self._parked_scan_at: float | None = None
+        self._parked_memory = ParkedBallMemory()
+        self._parked_scan_at: float | None = None  # 마지막으로 매트를 보기 시작한 시각
+        self._parked_scan: dict | None = None  # 나눠서 보는 중인 상태 (_scan_parked_part)
+        self._parked_key: tuple | None = None  # 기억한 px 좌표가 어느 캘리브레이션 것인지
+        self._parked_last_state: TrackerState | None = None
+        self._parked_logged: dict = {}  # 최근에 로그로 남긴 (이유, 자리) -> 시각
+        self._pre_putt_frame: np.ndarray | None = None  # 퍼팅 직전 사진 (추적 중에는 바뀌지 않는다)
+        self._vacated_spots: list[tuple[float, float]] = []  # 이번 추적 중에 빈 것을 확인한 자리
+        self._parked_empty: dict = {}  # 추적 중 멀리서 비어 보인 자리 -> 연속 횟수
+        self._unreachable_logged = False  # '갈 수 없는 거리' 로그를 이번 퍼팅에 남겼는지
+        self._side_jump: dict | None = None  # 옆으로 튀어서 확인을 기다리는 후보 {"pos", "t", "still"}
         # 43단계: 추적 중 다른 공을 맞혔으면 그 공을 따로 따라간다 {"pos": 지금 위치 px, "vel": 속도 px/초, "t": 시각, "missed": 못 찾은 횟수}
         # 44단계: + "seen_t": 실제로 마지막 본 시각, "margin": 그 자리로 보는 반경(px, 못 찾을수록 넓어진다)
         self._struck: dict | None = None
@@ -551,7 +580,7 @@ class VisionEngine(QObject):
             roi=plan.roi,
             prefer=plan.center,
             expected_area=self._expected_ball_area if self.calibration.is_calibrated() else None,
-            static_filter=self._static_filter if (self.static_objects.objects or self._parked_balls or self._struck) else None,
+            static_filter=self._static_filter if (self.static_objects.objects or self.tracker.state == TrackerState.TRACKING) else None,
         )
         self._stats_size_rejected += self.detector.last_size_rejected
         self._stats_detect_total += time.perf_counter() - detect_started
@@ -579,6 +608,7 @@ class VisionEngine(QObject):
             # 안 보이는 것과 구분이 안 되면 왜 궤적이 안 그려지는지 알기 어렵다.
             outside_mat = True
             detection = None
+        detection = self._check_side_jump(frame, detection, now)
         self.last_detection = detection
         self.last_detection_outside_mat = outside_mat
         # 검색 계획에 이번 결과(공 위치 또는 못 찾음)를 알려 준다 -> 다음 프레임의 예상 위치·속도
@@ -667,7 +697,7 @@ class VisionEngine(QObject):
         # 25단계: 고정 물체 수집 중이면 화면 전체 덩어리를 모은다 (수집 시간 동안만)
         self._feed_static_scan(frame, now)
 
-        # 42단계: 다른 공 위치 기억 (추적 대기 중 주기적으로, 추적이 끝나면 지움)
+        # 42단계: 다른 공 위치 기억 (추적하지 않는 동안 매트를 나눠서 살펴본다)
         self._update_parked_balls(frame, now)
 
         candidates = list(self.detector.last_candidates) if self.detection_debug else None
@@ -1778,10 +1808,10 @@ class VisionEngine(QObject):
         if self.static_collector.active:
             # 공이 움직이는 중에는 '가만히 있는 물체'를 제대로 모을 수 없다 -> 수집 취소 (이전 목록 유지)
             self._cancel_static_scan("추적 시작")
-        now = self._clock_hint if self._clock_hint is not None else time.time()
-        if self._parked_scan_at is None or now - self._parked_scan_at > PARKED_STALE_S:
-            # 42단계: 준비(ARMED) 없이 바로 친 퍼팅 등 - 다른 공 위치 기억이 없거나 오래됐으면 지금 한 번 본다
-            self._scan_parked_balls(self.last_raw_frame, now)
+        self._vacated_spots = []
+        self._parked_empty = {}
+        self._unreachable_logged = False
+        self._forget_parked_near_start()  # 준비 전에 친 퍼팅: 지금 친 공을 '놓인 공'으로 기억했을 수 있다
 
     # ------------------------------------------------------------------
     # 임시 추적: 시작 구역 원 밖으로 나가야 퍼팅으로 확정한다
@@ -2030,22 +2060,26 @@ class VisionEngine(QObject):
         self.search.lost_frames = 0
 
     def _ball_still_at(self, frame, point) -> bool:
-        """41단계: point(px) 바로 옆(FALSE_START_STILL_MM 안)에 공으로 보이는 덩어리가 있는지.
+        """41단계: point(px) 바로 옆(FALSE_START_STILL_MM 안)에 공으로 보이는 덩어리가 있는지."""
+        return self._find_still_ball(frame, point, FALSE_START_STILL_MM) is not None
+
+    def _find_still_ball(self, frame, point, within_mm: float) -> tuple[float, float] | None:
+        """point(px)에서 within_mm 안에 있는 공 덩어리의 위치(px). 없으면 None.
 
         추적 중의 검색 영역은 '공이 갈 곳' 주변이라 시작점의 공은 보통 찾지 않는다.
         그래서 시작점 둘레의 작은 사각형만 따로 검사한다 (매우 가볍다: 한 변 수십 px).
         고정 물체 자리(컵 등)와 매트 밖은 공으로 보지 않는다.
         """
         if frame is None or self.frame_size is None:
-            return False
+            return None
         ball_radius = self._ball_radius_px(*point) or 0.0
-        still_radius = self.calibration.mm_radius_to_px(point, FALSE_START_STILL_MM)
+        still_radius = self.calibration.mm_radius_to_px(point, within_mm)
         if still_radius is None:
-            return False
+            return None
         # 덩어리 전체가 들어오도록 공 반경만큼 넉넉하게 잘라 본다
         roi = _square_roi(point, still_radius + ball_radius * 1.5 + 2, self.frame_size)
         if roi is None:
-            return False
+            return None
         x0, y0, width, height = roi
         blobs = self.detector.find_blobs(
             frame[y0 : y0 + height, x0 : x0 + width], lambda bx, by: self._expected_ball_area(bx + x0, by + y0)
@@ -2062,8 +2096,8 @@ class VisionEngine(QObject):
                 continue
             if self.calibration.filter_outside_mat and not self.calibration.is_inside(x, y):
                 continue
-            return True
-        return False
+            return float(x), float(y)
+        return None
 
     def _check_false_start(self, frame, now: float) -> bool:
         """41단계: 방금 시작된 추적이 '가짜 출발'(공은 그대로 있는데 다른 물체를 쫓는 중)이면 취소한다.
@@ -2203,18 +2237,62 @@ class VisionEngine(QObject):
         self.changed.emit()
 
     def _update_parked_balls(self, frame, now: float) -> None:
-        """42단계: 추적 대기(ARMED) 동안 PARKED_RESCAN_S초마다 다른 공 위치를 새로 보고, 대기·추적이 아니면 지운다."""
+        """추적하지 않는 동안 다른 공들의 자리를 계속 살펴 기억한다 (규칙은 src/parked_balls.py).
+
+        - 추적 대기(ARMED)와, 자동 흐름이 공을 기다리는 동안(READY·FINISHED) 살핀다. 준비 전에 친 퍼팅도 있어서다.
+        - 추적 중(임시 추적 포함)에는 살피지 않는다. 처리 시간을 공 추적에만 쓴다.
+        - PARKED_SCAN_INTERVAL_S마다 매트를 한 번 보되, PARKED_SCAN_PARTS조각으로 나눠 사진 한 장에 한 조각씩만 본다.
+          한꺼번에 보면 1920x1080에서 약 9ms(느린 PC는 더)가 걸려 사진을 놓칠 수 있다.
+        """
         state = self.tracker.state
-        if state == TrackerState.ARMED:
-            if self._parked_scan_at is None or now - self._parked_scan_at >= PARKED_RESCAN_S:
-                self._scan_parked_balls(frame, now)
-        if state != TrackerState.TRACKING:
-            self._struck = None  # 43단계: 부딪친 공 기억은 그 추적에만 쓴다
-        if state not in (TrackerState.ARMED, TrackerState.TRACKING):
-            if self._parked_balls:
-                logger.debug("다른 공 위치 기억을 지움 (추적 끝)")
-            self._parked_balls = []
+        previous, self._parked_last_state = self._parked_last_state, state
+        if state == TrackerState.TRACKING:
+            self._parked_scan = None  # 보던 것은 버린다
+            return
+        self._struck = None  # 43단계: 부딪친 공 기억은 그 추적에만 쓴다
+        self._side_jump = None
+        self._pre_putt_frame = frame  # 퍼팅 직전 사진: 추적이 시작되면 더 바뀌지 않는다
+
+        # 캘리브레이션·화면 크기가 바뀌면 px로 기억한 자리는 쓸 수 없다
+        key = (self.frame_size, id(self.calibration.matrix)) if self.calibration.is_calibrated() else None
+        if key is None or key != self._parked_key or state in (TrackerState.IDLE, TrackerState.CALIBRATING):
+            self._parked_memory.clear()
+            self._parked_scan = None
             self._parked_scan_at = None
+            self._parked_key = key
+        if key is None:
+            return
+
+        if previous == TrackerState.TRACKING and state == TrackerState.FINISHED:
+            stop = self.tracker.stop_position
+            if self.tracker.finish_reason == STOP_REASON and stop is not None:
+                # 방금 멈춘 공은 그 자리에 놓여 있다 -> 다음 퍼팅으로 넘긴다. 치웠으면 빈자리 규칙으로 지워진다
+                self._parked_memory.remember(stop, self._same_ball_radius_px(stop))
+
+        if state != TrackerState.ARMED and not (
+            self._auto_active() and state in (TrackerState.READY, TrackerState.FINISHED)
+        ):
+            self._parked_scan = None
+            return
+        self._confirm_parked_balls(frame)
+        if state == TrackerState.ARMED and (
+            self._parked_scan_at is None or now - self._parked_scan_at > PARKED_FRESH_S
+        ):
+            # 버튼으로 바로 준비한 경우 등: 살펴본 적이 없거나 오래됐으면 나누지 않고 바로 한 번 다 본다
+            self._scan_parked_balls(frame, now)
+        elif self._parked_scan is not None or (
+            self._parked_scan_at is None or now - self._parked_scan_at >= PARKED_SCAN_INTERVAL_S - TIME_EPSILON_S
+        ):
+            self._scan_parked_part(frame, now)
+
+    @property
+    def _parked_balls(self) -> list[tuple[float, float]]:
+        """기억하고 있는 다른 공 자리들 (px)."""
+        return self._parked_memory.positions()
+
+    def _same_ball_radius_px(self, point) -> float:
+        """두 위치를 '같은 자리의 공'으로 볼 거리(px): 공 반지름. 서로 다른 공은 지름보다 가까울 수 없다."""
+        return max(3.0, self._ball_radius_px(*point) or 0.0)
 
     def _check_collision(self, frame, now: float) -> None:
         """43단계: 추적 중인 공이 기억한 다른 공을 맞혔는지 보고, 맞았으면 그 '맞은 공'을 따로 따라간다.
@@ -2243,12 +2321,27 @@ class VisionEngine(QObject):
         velocity = self.tracker.last_velocity_px or (0.0, 0.0)
         speed = math.hypot(velocity[0], velocity[1])
         reach = diameter + (self.calibration.mm_radius_to_px(last, COLLISION_NEAR_MM) or 0.0) + speed * HOLE_LOOKAHEAD_S
+        # 추적 중인 공이 지금까지 실제로 갈 수 있었던 거리. 이보다 먼 자리가 비었으면 우리 공이 맞힌 것이 아니다
+        possible = diameter * 1.5 + speed * max(0.0, now - trajectory[-1].timestamp) * 1.2
         for spot in self._parked_balls:
             distance = math.hypot(last[0] - spot[0], last[1] - spot[1])
-            if distance > reach or distance <= 0:
+            if distance > reach + speed * HOLE_LOOKAHEAD_S or distance <= 0:
                 continue
             if self._ball_still_at(frame, spot):
+                self._parked_empty.pop(spot, None)
                 continue  # 그 공은 아직 제자리 -> 부딪치지 않았다 (옆을 지나가는 중)
+            gone_before = self._was_empty_before_putt(spot)
+            if gone_before or distance > possible or spot in self._parked_empty:
+                # 공이 닿기 전부터 비어 있다 = 퍼팅 직전에 치운 공의 자리. 한 장만 안 보인 것일 수 있어 두 번 확인한다
+                # (퍼팅 직전 사진에서도 비어 있었으면 바로 안다)
+                self._parked_empty[spot] = self._parked_empty.get(spot, 0) + 1
+                if gone_before or self._parked_empty[spot] >= 2:
+                    self._parked_memory.drop(spot)
+                    self._vacated_spots.append(spot)
+                    logger.info("기억한 공이 이미 치워져 있음 - %s", _mm_text(self.calibration.pixel_to_real(*spot)))
+                continue
+            if distance > reach:
+                continue
             # 맞은 공은 '친 공 -> 맞은 공' 방향(n)으로 출발한다. 같은 무게의 공이므로 친 공 속도 중 n 방향 성분을
             # 맞은 공이 거의 다 가져간다 (정면 충돌이면 친 공은 그 자리에 서고 맞은 공이 같은 속도로 굴러감).
             ux, uy = (spot[0] - last[0]) / distance, (spot[1] - last[1]) / distance
@@ -2264,7 +2357,8 @@ class VisionEngine(QObject):
                 "missed": 0,
                 "margin": None,
             }
-            self._parked_balls = [p for p in self._parked_balls if p != spot]
+            self._parked_memory.drop(spot)
+            self._vacated_spots.append(spot)
             # 44단계: 친 공의 검색 '예상 위치'도 바꾼다. 예전에는 충돌 전 속도로 계속 앞으로 나가서, 바로 그 자리로
             # 굴러가는 맞은 공을 고르고 궤적이 맞은 공으로 넘어갔다. 친 공에는 n 방향을 뺀 옆 방향 성분만 남는다.
             self.search.velocity = (velocity[0] - along * ux, velocity[1] - along * uy)
@@ -2334,59 +2428,363 @@ class VisionEngine(QObject):
         struck["margin"] = self.calibration.mm_radius_to_px(position, PARKED_MARGIN_MM * 2) or 0.0
 
     def _scan_parked_balls(self, frame, now: float) -> None:
-        """42단계: 매트 위에 가만히 놓인 다른 공들의 위치를 기억한다.
+        """매트 전체를 이번 사진 한 장에서 다 본다 (처음 한 번만. 평소에는 _scan_parked_part로 나눠서 본다)."""
+        self._parked_scan = None
+        while True:
+            self._scan_parked_part(frame, now)
+            if self._parked_scan is None:
+                return
+
+    def _scan_parked_part(self, frame, now: float) -> None:
+        """42단계: 매트 위에 가만히 놓인 다른 공들을 찾는다. 한 번 부를 때마다 매트의 한 조각(세로 띠)만 본다.
 
         왜 필요한가 (현장): 퍼팅한 공이 가는 곳(컵 근처 등)에 다른 공이 놓여 있으면, 공을 잠깐 놓치거나
         공이 느려질 때 그 공을 다음 위치로 잡아서 궤적이 다른 공으로 넘어갔다.
-        방법: 매트 영역에서 공 모양 덩어리를 모두 찾아 위치를 기억한다. 시작점 둘레(지금 칠 공)와
-        고정 물체(컵 등)는 뺀다. 추적 중에는 그 자리(공 반경 + PARKED_MARGIN_MM 안)의 후보를 공으로 보지 않는다.
+        방법: 공 모양 덩어리를 모두 찾아 위치를 기억한다. 지금 칠 공(시작점 둘레·시작 구역)과 고정 물체(컵 등)는 뺀다.
+        추적 중에는 그 자리(공 반경 + PARKED_MARGIN_MM 안)의 후보를 공으로 보지 않는다.
         움직이는 공은 다른 공에 닿아도 두 중심 사이가 공 지름 이상이라 걸러지지 않는다.
-        다른 공을 맞혀 그 공이 움직이면 제자리를 벗어나므로 다시 보인다.
         """
-        self._parked_scan_at = now
-        if frame is None or self.frame_size is None or not self.calibration.is_calibrated():
-            self._parked_balls = []
-            return
-        corners = np.array(self.calibration.corners, dtype=float)
-        x0 = max(0, int(corners[:, 0].min()))
-        y0 = max(0, int(corners[:, 1].min()))
-        x1 = min(self.frame_size[0], int(math.ceil(corners[:, 0].max())) + 1)
-        y1 = min(self.frame_size[1], int(math.ceil(corners[:, 1].max())) + 1)
-        if x1 - x0 < 2 or y1 - y0 < 2:
-            return
+        scan = self._parked_scan
+        if scan is None:
+            corners = np.array(self.calibration.corners, dtype=float)
+            x0, y0 = max(0, int(corners[:, 0].min())), max(0, int(corners[:, 1].min()))
+            x1 = min(self.frame_size[0], int(math.ceil(corners[:, 0].max())) + 1)
+            y1 = min(self.frame_size[1], int(math.ceil(corners[:, 1].max())) + 1)
+            self._parked_scan_at = now
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                return
+            # 띠 경계에 걸친 공이 잘리지 않게 양옆을 더 보고(pad), 중심이 자기 띠 안에 있는 것만 센다
+            radius = max(self._ball_radius_px(*c) or 0.0 for c in self.calibration.corners)
+            scan = self._parked_scan = {
+                "edges": np.linspace(x0, x1, PARKED_SCAN_PARTS + 1).astype(int).tolist(),
+                "y": (y0, y1), "pad": int(radius * 3) + 10, "part": 0, "found": [], "rejected": [],
+            }
+        part, (y0, y1) = scan["part"], scan["y"]
+        left, right = scan["edges"][part], scan["edges"][part + 1]
+        x0, x1 = max(0, left - scan["pad"]), min(self.frame_size[0], right + scan["pad"])
         blobs = self.detector.find_blobs(
             frame[y0:y1, x0:x1], lambda bx, by: self._expected_ball_area(bx + x0, by + y0)
         )
-        # 지금 칠 공(시작점)·추적 중인 공 둘레는 빼고 기억한다
-        keep_clear = []
-        if self.tracker.start_position is not None:
-            keep_clear.append(self.tracker.start_position)
-        if self.tracker.trajectory:
-            last = self.tracker.trajectory[-1]
-            keep_clear.append((last.x, last.y))
-        clear_mm = [self.calibration.pixel_to_real(*p) for p in keep_clear]
-        parked = []
+        clear = self._parked_clear_areas()
         for blob in blobs:
-            if not blob.accepted:
+            x, y = float(blob.x + x0), float(blob.y + y0)
+            if not left <= x < right or not self.calibration.is_inside(x, y):
                 continue
-            x, y = blob.x + x0, blob.y + y0
-            if not self.calibration.is_inside(x, y):
-                continue
-            if self.static_objects.objects and self.static_objects.is_static_candidate(x, y, True, self._ball_radius_px(x, y)):
-                continue
-            mm = self.calibration.pixel_to_real(x, y)
-            if mm is None:
-                continue
-            if any(c is not None and math.hypot(mm[0] - c[0], mm[1] - c[1]) < PARKED_START_CLEAR_MM for c in clear_mm):
-                continue
-            parked.append((float(x), float(y)))
-        if len(parked) != len(self._parked_balls):
-            logger.info("다른 공 %d개 위치 기억 - 추적 중에는 그 자리를 공으로 보지 않습니다", len(parked))
-        self._parked_balls = parked
+            why = self._parked_reject_reason(blob, x, y, clear)
+            if why is None:
+                scan["found"].append((x, y))
+            elif why:
+                scan["rejected"].append((x, y, why))
+        scan["part"] += 1
+        if scan["part"] < PARKED_SCAN_PARTS:
+            return
+        self._parked_scan = None
+        self._finish_parked_scan(scan["found"], scan["rejected"], clear, now)
+
+    def _parked_clear_areas(self) -> list[tuple[tuple[float, float], float]]:
+        """'지금 칠 공'이 있는 곳 [(중심 mm, 반경 mm)]: 이 안의 공은 다른 공으로 기억하지 않는다.
+
+        앞 퍼팅의 궤적은 보지 않는다. 자동 준비 때 화면에 보여 주려고 남겨 둔 것이라, 그 끝점을 빼면
+        방금 멈춘 공을 기억하지 못한다 (현장 2026-12-24 id 2484: 궤적이 그 공으로 넘어감).
+        """
+        if self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING):
+            start = self.tracker.start_position
+            start_mm = self.calibration.pixel_to_real(*start) if start is not None else None
+            return [(start_mm, PARKED_START_CLEAR_MM)] if start_mm is not None else []
+        zone_mm = self.auto_zone_mm()  # 공을 기다리는 중: 시작 구역에 놓이는 공이 곧 칠 공이다
+        return [(zone_mm, self._zone_accept_radius_mm())] if zone_mm is not None else []
+
+    def _parked_reject_reason(self, blob, x: float, y: float, clear) -> str | None:
+        """다른 공으로 기억하지 않을 이유. None이면 기억할 공이고, 빈 글자면 공과 거리가 멀어 로그에도 남기지 않는다."""
+        ratio = f"x{blob.area_ratio:.2f}" if blob.area_ratio else f"{blob.area:.0f}px²"
+        if not blob.accepted:
+            low, high = PARKED_LOG_AREA_RATIO
+            if blob.area_ratio is not None and not low <= blob.area_ratio <= high:
+                return ""  # 잔털 잡티나 사람·큰 물체
+            if blob.reject == REJECT_SIZE:
+                return f"크기 {ratio}"
+            return f"모양 (둥근 정도 {blob.circularity:.2f}, 크기 {ratio})"
+        if self.static_objects.objects and self.static_objects.is_static_candidate(x, y, True, self._ball_radius_px(x, y)):
+            return "고정 물체 자리"
+        mm = self.calibration.pixel_to_real(x, y)
+        if mm is None:
+            return ""
+        for center, radius in clear:
+            distance = math.hypot(mm[0] - center[0], mm[1] - center[1])
+            if distance < radius:
+                # 지금 칠 공 자체는 당연히 빠지는 것이라 남기지 않는다
+                return "" if distance < self.ball["diameter_mm"] else f"시작점 근처 ({distance:.0f}mm)"
+        return None
+
+    def _finish_parked_scan(self, found, rejected, clear, now: float) -> None:
+        """매트를 한 번 다 봤다: 기억을 고치고, 달라진 것과 버린 후보의 이유를 로그에 남긴다."""
+        memory = self._parked_memory
+        before = len(memory.positions())
+        missed = memory.update(found, lambda pos: self._same_ball_radius_px(pos))
+        self._forget_parked_near_start(clear)
+        if self.tracker.state == TrackerState.ARMED:
+            self._log_parked_rejects(missed, rejected, now)
+        self._log_parked_count(before)
+
+    def _forget_parked_near_start(self, clear=None) -> None:
+        """지금 칠 공의 둘레에 있는 자리를 기억에서 뺀다 (기다리는 동안 그 공을 '놓인 공'으로 기억했을 수 있다)."""
+        for spot in list(self._parked_memory.spots):
+            mm = self.calibration.pixel_to_real(*spot.pos)
+            for center, radius in self._parked_clear_areas() if clear is None else clear:
+                if mm is not None and math.hypot(mm[0] - center[0], mm[1] - center[1]) < radius:
+                    self._parked_memory.drop(spot.pos)
+
+    def _confirm_parked_balls(self, frame) -> None:
+        """한 번만 보인 자리를 다음 사진에서 그 둘레만 다시 본다 (0.5초를 기다리지 않고 바로 확인. 매우 가볍다)."""
+        before = len(self._parked_memory.positions())
+        for spot in self._parked_memory.unconfirmed()[:PARKED_CONFIRM_PER_FRAME]:
+            position = self._find_still_ball(frame, spot.pos, SIDE_JUMP_STILL_MM)
+            if position is None:
+                self._parked_memory.drop(spot.pos)
+            else:
+                spot.pos, spot.seen = position, spot.seen + 1
+        self._log_parked_count(before)
+
+    def _log_parked_count(self, before: int) -> None:
+        spots = self._parked_memory.positions()
+        if len(spots) != before:
+            shown = ", ".join(_mm_text(self.calibration.pixel_to_real(*p)) for p in spots[:PARKED_LOG_MAX])
+            more = f" 외 {len(spots) - PARKED_LOG_MAX}개" if len(spots) > PARKED_LOG_MAX else ""
+            logger.info(
+                "다른 공 %d개 위치 기억 - 추적 중에는 그 자리를 공으로 보지 않습니다%s",
+                len(spots),
+                f": {shown}{more}" if spots else "",
+            )
+
+    def _log_parked_rejects(self, missed, rejected, now: float) -> None:
+        """기억한 공이 안 보인 일과, 공 후보를 버린 이유를 남긴다. 같은 자리·같은 이유는 PARKED_LOG_REPEAT_S 동안 한 번만."""
+        lines = []
+        for spot in missed:
+            near = [r for r in rejected if math.hypot(r[0] - spot.pos[0], r[1] - spot.pos[1]) <= self._same_ball_radius_px(spot.pos) * 2]
+            lines.append((spot.pos, "missed", f"기억한 공이 안 보임 ({near[0][2] if near else '공 색 덩어리가 없음'})"))
+        lines += [((x, y), why.split()[0], why) for x, y, why in rejected]
+        texts = []
+        for pos, kind, text in lines:
+            mm = self.calibration.pixel_to_real(*pos)
+            key = (kind, round(mm[0] / 50), round(mm[1] / 50)) if mm is not None else (kind, None, None)
+            if now - self._parked_logged.get(key, float("-inf")) >= PARKED_LOG_REPEAT_S:
+                self._parked_logged[key] = now
+                texts.append(f"{_mm_text(mm)} {text}")
+        if len(self._parked_logged) > 500:  # 오래 켜 두어도 계속 커지지 않게
+            self._parked_logged = {k: t for k, t in self._parked_logged.items() if now - t < PARKED_LOG_REPEAT_S}
+        if texts:
+            more = f" 외 {len(texts) - PARKED_LOG_MAX}개" if len(texts) > PARKED_LOG_MAX else ""
+            logger.info("다른 공 찾기에서 뺀 후보: %s%s", ", ".join(texts[:PARKED_LOG_MAX]), more)
+
+    def _tracked_ball_covers(self, x: float, y: float) -> bool:
+        """추적 중인 공을 방금 (x, y)에 거의 겹치는 곳에서 봤는지. 그렇다면 그 자리에 다른 공이 있을 수 없다.
+
+        두 공의 중심은 지름보다 가까워질 수 없다. 그래서 치운 공의 자리에 굴러와 멈추는 공은 걸러지지 않는다.
+        """
+        last = self.search.last_position
+        diameter = 2.0 * (self._ball_radius_px(x, y) or 0.0)
+        return last is not None and math.hypot(x - last[0], y - last[1]) < diameter * PARKED_OVERLAP_RATIO
+
+    def _near_vacated(self, x: float, y: float) -> bool:
+        """이번 추적 중에 비어 있는 것을 확인한 자리인지 (맞아서 떠난 공, 이미 치운 공)."""
+        reach = 2.0 * (self._ball_radius_px(x, y) or 0.0)
+        return any(math.hypot(x - px, y - py) <= reach for px, py in self._vacated_spots)
+
+    def _was_empty_before_putt(self, spot) -> bool:
+        """기억한 자리가 퍼팅 직전 사진에서 이미 비어 있었는지 (공을 치우고 곧바로 친 경우).
+
+        한 장에서 공을 못 찾은 것만으로는 믿지 않는다. 마지막으로 매트를 봤을 때도 안 보였거나,
+        그 자리가 지금(비어 있음)과 똑같이 보일 때만 비어 있었다고 본다.
+        """
+        if self._pre_putt_frame is None or self._find_still_ball(self._pre_putt_frame, spot, FALSE_START_STILL_MM) is not None:
+            return False
+        remembered = self._parked_memory.nearest(spot, 1.0)
+        return (remembered is not None and remembered.missed > 0) or self._same_as_before_putt(*spot)
+
+    def _same_as_before_putt(self, x: float, y: float) -> bool:
+        """퍼팅 직전 사진과 지금 사진에서 (x, y) 둘레가 똑같은지 = 그 공은 치기 전부터 거기 있었다."""
+        before, frame = self._pre_putt_frame, self.last_raw_frame
+        radius = self._ball_radius_px(x, y)
+        if before is None or frame is None or before.shape != frame.shape or not radius:
+            return False
+        roi = _square_roi((x, y), radius * 1.2 + 1, self.frame_size)
+        if roi is None:
+            return False
+        x0, y0, width, height = roi
+        area = (slice(y0, y0 + height), slice(x0, x0 + width))
+        return float(cv2.absdiff(before[area], frame[area]).mean()) < PRE_PUTT_SAME_LEVEL
+
+    def _was_there_before_putt(self, x: float, y: float) -> bool:
+        """6번 규칙: 이 후보가 치기 전부터 놓여 있던 공이면 True (기억에도 넣어 다음 사진부터 바로 거른다)."""
+        if not self.tracker.pre_putt_photo_check or self._near_vacated(x, y) or self._tracked_ball_covers(x, y):
+            return False
+        mm = self.calibration.pixel_to_real(x, y) if self.calibration.is_calibrated() else None
+        if mm is None or any(math.hypot(mm[0] - c[0], mm[1] - c[1]) < r for c, r in self._parked_clear_areas()):
+            return False  # 시작점 둘레는 '가짜 출발' 검사가 따로 본다
+        if not self._same_as_before_putt(x, y):
+            return False
+        self._parked_memory.remember((x, y), self._same_ball_radius_px((x, y)))
+        logger.info("퍼팅 직전 사진에도 있던 공이라 거름 - %s", _mm_text(mm))
+        return True
+
+    # ------------------------------------------------------------------
+    # 5번 규칙: 굴러가던 공이 갑자기 옆으로 튀어 멈춘 공으로 바뀌면 받아들이지 않는다
+    # ------------------------------------------------------------------
+    def _is_unreachable(self, x: float, y: float) -> bool:
+        """추적 중인 공이 마지막으로 보인 뒤 지난 시간 동안 (x, y)까지 갈 수 없는지.
+
+        현장 2026-12-24 id 2481: 약 0.4m/s로 느려진 공을 놓친 뒤, 화면 전체에서 찾다가 1.6m 떨어진 앞 공으로 넘어갔다.
+        """
+        last, seen_at, now = self.search.last_position, self.search.last_time, self._clock_hint
+        if (
+            not self.tracker.side_jump_check
+            or self.tracker.provisional
+            or self._struck is not None  # 부딪친 뒤에는 친 공의 속도를 추측해서 쓰므로 믿을 수 없다
+            or last is None
+            or seen_at is None
+            or now is None
+            or len(self.tracker.trajectory) < SIDE_JUMP_MIN_POINTS
+            or not self.calibration.is_calibrated()
+        ):
+            return False
+        # 속도는 두 가지로 잰 것 중 빠른 쪽 (검색 예상용 속도, 마지막 두 위치의 속도)
+        speed = 0.0
+        last_mm = self.calibration.pixel_to_real(*last)
+        for vx, vy in (self.search.velocity, self.tracker.last_velocity_px or (0.0, 0.0)):
+            ahead_mm = self.calibration.pixel_to_real(last[0] + vx * 0.05, last[1] + vy * 0.05)
+            if last_mm is not None and ahead_mm is not None:
+                speed = max(speed, math.hypot(ahead_mm[0] - last_mm[0], ahead_mm[1] - last_mm[1]) / 0.05)
+        here_mm = self.calibration.pixel_to_real(x, y)
+        if last_mm is None or here_mm is None:
+            return False
+        distance = math.hypot(here_mm[0] - last_mm[0], here_mm[1] - last_mm[1])
+        limit = speed * max(0.0, now - seen_at) * REACH_SPEED_RATIO + REACH_MARGIN_MM
+        if distance <= limit:
+            return False
+        if not self._unreachable_logged:
+            self._unreachable_logged = True  # 한 퍼팅에 한 번만
+            logger.info(
+                "갈 수 없는 거리의 후보를 거름 - %s에서 %s까지 %.0fmm (%.2f초 동안 갈 수 있는 거리 %.0fmm)",
+                _mm_text(last_mm), _mm_text(here_mm), distance, now - seen_at, limit,
+            )
+        return True
+
+    def _is_side_jump(self, x: float, y: float) -> bool:
+        """추적 중인 빠른 공의 다음 위치라고 보기에는 가던 길에서 너무 옆(또는 뒤)인지."""
+        last = self.search.last_position
+        if last is None or len(self.tracker.trajectory) < SIDE_JUMP_MIN_POINTS:
+            return False  # 막 출발한 공은 방향을 아직 모른다
+        vx, vy = self.search.velocity
+        last_mm = self.calibration.pixel_to_real(*last)
+        ahead_mm = self.calibration.pixel_to_real(last[0] + vx * 0.05, last[1] + vy * 0.05)
+        here_mm = self.calibration.pixel_to_real(x, y)
+        if last_mm is None or ahead_mm is None or here_mm is None:
+            return False
+        ux, uy = ahead_mm[0] - last_mm[0], ahead_mm[1] - last_mm[1]
+        step = math.hypot(ux, uy)
+        if step / 0.05 < SIDE_JUMP_MIN_SPEED_MM_S:
+            return False  # 거의 멈춘 공은 좌표 흔들림 때문에 방향이 의미 없다
+        dx, dy = here_mm[0] - last_mm[0], here_mm[1] - last_mm[1]
+        along = (dx * ux + dy * uy) / step
+        aside = abs(dx * uy - dy * ux) / step
+        diameter = float(self.ball["diameter_mm"])
+        return along < -diameter or aside > max(diameter, abs(along) * SIDE_JUMP_RATIO)
+
+    def _check_side_jump(self, frame, detection, now: float):
+        """옆으로 튄 후보를 바로 믿지 않고 한두 장 더 본다. 이번 사진에서 쓸 공 위치(없으면 None)를 돌려준다.
+
+        - 가던 방향에서 공이 다시 보이면: 튄 후보를 버린다.
+        - 튄 후보가 계속 움직이면: 벽에 맞고 꺾인 공이다 -> 미뤄 둔 점까지 궤적에 넣고 따라간다.
+        - 튄 후보가 가만히 있으면: 치기 전에 그 자리에 공이 없었을 때만 받아들인다 (굴러와 멈춘 공).
+          공이 있었거나 알 수 없으면 놓인 공으로 기억하고, 가던 방향에서 계속 찾는다.
+        """
+        if (
+            not self.tracker.side_jump_check
+            or self.tracker.state != TrackerState.TRACKING
+            or self.tracker.provisional
+            or self._struck is not None  # 다른 공을 맞힌 뒤에는 43·44단계의 충돌 처리가 방향을 정한다
+            or not self.calibration.is_calibrated()
+        ):
+            self._side_jump = None
+            return detection
+        pending = self._side_jump
+        jumped = detection is not None and self._is_side_jump(detection.x, detection.y)
+        if pending is None:
+            if not jumped:
+                return detection
+            self._side_jump = {"pos": (float(detection.x), float(detection.y)), "t": now, "still": 0}
+            return None
+        where = _mm_text(self.calibration.pixel_to_real(*pending["pos"]))
+        if detection is not None and not jumped:
+            self._side_jump = None
+            logger.info("옆으로 튄 후보 %s를 거름 - 가던 방향에서 공을 다시 찾았습니다", where)
+            return detection
+
+        blob = self._find_near_jump(frame, pending, now)
+        if blob is None:
+            if now - pending["t"] > SIDE_JUMP_WAIT_S:
+                self._side_jump = None  # 잠깐 보인 잡티였다
+            return None
+        still_px = self.calibration.mm_radius_to_px(pending["pos"], SIDE_JUMP_STILL_MM) or 0.0
+        if math.hypot(blob.x - pending["pos"][0], blob.y - pending["pos"][1]) <= still_px:
+            pending["still"] += 1
+            if pending["still"] < SIDE_JUMP_STILL_FRAMES:
+                return None
+            if self._had_ball_before_putt(*pending["pos"]):
+                self._side_jump = None
+                self._parked_memory.remember(pending["pos"], self._same_ball_radius_px(pending["pos"]))
+                logger.info("옆으로 튄 후보 %s를 거름 - 가만히 놓인 다른 공입니다. 가던 방향에서 계속 찾습니다", where)
+                return None
+        # 진짜로 방향이 바뀐 공: 미뤄 둔 점부터 이어서 기록한다
+        self._side_jump = None
+        (x, y), t = pending["pos"], pending["t"]
+        self.tracker.add_trajectory_point(int(x), int(y), t)
+        self.tracker.update_detection(int(x), int(y), t)
+        self.search.last_position, self.search.last_time, self.search.lost_frames = (x, y), t, 0
+        if now > t:
+            self.search.velocity = ((blob.x - x) / (now - t), (blob.y - y) / (now - t))
+        logger.info("공의 방향이 갑자기 바뀜 - %s에서 꺾인 공을 계속 추적합니다 (벽에 맞음 등)", where)
+        radius = int(math.sqrt(blob.area / math.pi))
+        return BallDetection(x=blob.x, y=blob.y, radius=radius, area=blob.area, profile=blob.profile)
+
+    def _find_near_jump(self, frame, pending, now: float):
+        """미뤄 둔 후보가 지금 어디 있는지: 그 자리에서 공이 갈 수 있는 거리 안의 공 덩어리 (그 자리에 있으면 그것 먼저)."""
+        x, y = pending["pos"]
+        speed = math.hypot(*self.search.velocity)
+        reach = speed * (now - pending["t"]) * 1.2 + (self.calibration.mm_radius_to_px((x, y), 60.0) or 0.0)
+        roi = _square_roi((x, y), reach, self.frame_size)
+        if roi is None:
+            return None
+        x0, y0, width, height = roi
+        blobs = self.detector.find_blobs(
+            frame[y0 : y0 + height, x0 : x0 + width], lambda bx, by: self._expected_ball_area(bx + x0, by + y0)
+        )
+        best = None
+        for blob in blobs:
+            blob.x, blob.y = blob.x + x0, blob.y + y0
+            distance = math.hypot(blob.x - x, blob.y - y)
+            if (
+                blob.accepted
+                and distance <= reach
+                and (not self.calibration.filter_outside_mat or self.calibration.is_inside(blob.x, blob.y))
+                and not self._static_filter(blob.x, blob.y, True)
+                and (best is None or distance < best[0])
+            ):
+                best = (distance, blob)
+        return best[1] if best is not None else None
+
+    def _had_ball_before_putt(self, x: float, y: float) -> bool:
+        """퍼팅 직전 사진의 그 자리에 공이 있었는지. 사진이 없으면(알 수 없으면) True."""
+        if self._near_vacated(x, y):
+            return False
+        before = self._pre_putt_frame
+        if before is None or self.last_raw_frame is None or before.shape != self.last_raw_frame.shape:
+            return True
+        return self._same_as_before_putt(x, y) or self._find_still_ball(before, (x, y), FALSE_START_STILL_MM) is not None
 
     def _near_parked_ball(self, x: float, y: float) -> bool:
         """42단계: (x, y)가 기억한 다른 공 자리인지 (추적 중에만 쓴다)."""
-        if not self._parked_balls:
+        if not self._parked_balls or self._tracked_ball_covers(x, y):
             return False
         radius = (self._ball_radius_px(x, y) or 0.0) + (self.calibration.mm_radius_to_px((x, y), PARKED_MARGIN_MM) or 0.0)
         return any(math.hypot(x - px, y - py) <= radius for px, py in self._parked_balls)
@@ -2673,6 +3071,8 @@ class VisionEngine(QObject):
         """
         if self.tracker.state == TrackerState.TRACKING:
             if self._near_parked_ball(x, y):
+                return True
+            if ball_ok and (self._is_unreachable(x, y) or self._was_there_before_putt(x, y)):
                 return True
             struck = self._struck
             if struck is not None:
