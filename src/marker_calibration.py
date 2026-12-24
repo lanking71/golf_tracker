@@ -7,7 +7,7 @@
 - 카메라·화면(Qt)·통신을 모르는 순수 계산만 한다. 그래서 카메라 없이 시험할 수 있다.
 - 점 번호(1~4)의 순서는 쓰지 않는다. 게임마다 번호의 뜻이 달라서, 항상 mm 위치로 계산한다.
 - 점은 매트 끝에서 안쪽(기본 150mm)에 있으므로, 매트 끝점은 점보다 바깥쪽을 계산으로 늘려서 구한다.
-- 사진에서 점을 찾는 일, 점의 크기·둥근 정도 검사는 다음 단계에서 만든다.
+- 사진에서 점을 찾는 일은 src/marker_finder.py가 한다. 그 결과의 크기·둥근 정도는 dot_warnings()로 검사한다.
 """
 
 import math
@@ -33,6 +33,10 @@ BAD_CORNERS = "bad_corners"  # 계산한 매트가 올바른 사각형이 아님
 CORNERS_OUT_OF_FRAME = "corners_out_of_frame"  # 계산한 매트 끝이 화면 밖
 # 경고 코드 (저장은 할 수 있다)
 ASPECT_MISMATCH = "aspect_mismatch"  # 매트 크기와 화면에 보이는 모양의 비율이 크게 다름
+DOT_NOT_ROUND = "dot_not_round"  # 둥글지 않은 점이 있음 (일부가 잘렸을 수 있음)
+DOT_SIZE_MISMATCH = "dot_size_mismatch"  # 점 크기를 mm로 바꿔 보니 게임이 알려 준 지름과 다름
+# 점 지름이 알려 준 값의 이 비율 범위를 벗어나면 경고한다 (빛 번짐으로 조금 커 보이는 것은 허용)
+DOT_SIZE_RANGE = (0.8, 1.25)
 
 
 @dataclass
@@ -152,3 +156,30 @@ def compute_mat_corners(
     if problem is None and aspect_ratio_warning(corners, mat_width_mm, mat_height_mm) is not None:
         warnings.append(ASPECT_MISMATCH)
     return MarkerResult(corners=corners, problem=problem, warnings=warnings)
+
+
+def dot_warnings(
+    markers, spots: dict, corners, mat_width_mm: float, mat_height_mm: float, diameter_mm: float = 80.0
+) -> list[str]:
+    """찾은 점들의 모양과 크기를 검사해 경고 코드 목록을 돌려준다 (저장은 막지 않는다).
+
+    spots: {점 번호: MarkerSpot}, corners: compute_mat_corners()가 계산한 매트 끝점.
+    점 4개로 만든 변환표는 언제나 딱 맞아서, 엉뚱한 것을 점으로 골라도 계산으로는 알 수 없다.
+    그래서 계산한 매트 위에 지름 80mm 원을 그렸을 때의 크기와 실제로 찾은 크기를 비교한다.
+    """
+    warnings = []
+    if any(not spots[m["no"]].is_round for m in markers):
+        warnings.append(DOT_NOT_ROUND)
+    ends_mm = [(0, 0), (mat_width_mm, 0), (mat_width_mm, mat_height_mm), (0, mat_height_mm)]
+    to_px = cv2.getPerspectiveTransform(np.array(ends_mm, np.float32), np.array(corners, np.float32))
+    angles = np.linspace(0, 2 * np.pi, 32, endpoint=False)
+    for marker in markers:
+        circle = np.stack([
+            marker["x_mm"] + diameter_mm / 2 * np.cos(angles), marker["y_mm"] + diameter_mm / 2 * np.sin(angles)
+        ], axis=1)
+        outline = cv2.perspectiveTransform(circle.reshape(1, -1, 2), to_px)[0]
+        expected = 2 * math.sqrt(cv2.contourArea(outline.astype(np.float32)) / math.pi)
+        if not DOT_SIZE_RANGE[0] <= spots[marker["no"]].diameter_px / expected <= DOT_SIZE_RANGE[1]:
+            warnings.append(DOT_SIZE_MISMATCH)
+            break
+    return warnings
