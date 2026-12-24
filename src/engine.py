@@ -2361,7 +2361,9 @@ class VisionEngine(QObject):
         keep_clear = []
         if self.tracker.start_position is not None:
             keep_clear.append(self.tracker.start_position)
-        if self.tracker.trajectory:
+        if self.tracker.state == TrackerState.TRACKING and self.tracker.trajectory:
+            # 추적 중일 때만 뺀다. 자동 준비(ARMED) 때 남아 있는 궤적은 화면에 보여 주려고 둔 '앞 퍼팅'의 것이라,
+            # 그 끝점을 빼면 방금 멈춘 공을 기억하지 못한다 (현장 2026-12-24 id 2484: 궤적이 그 공으로 넘어감)
             last = self.tracker.trajectory[-1]
             keep_clear.append((last.x, last.y))
         clear_mm = [self.calibration.pixel_to_real(*p) for p in keep_clear]
