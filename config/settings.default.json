@@ -81,7 +81,9 @@
         "max_consecutive_jumps": 10,
         "stop_threshold": 3,
         "stop_duration": 1.0,
-        "lost_duration": 2.0
+        "lost_duration": 2.0,
+        "short_track_max_points": 4,
+        "short_track_min_distance_mm": 300
     },
     "search": {
         "enabled": true,

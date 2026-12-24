@@ -223,10 +223,10 @@ class AutoEngineTests(AutoEngineTestCase):
         self.assertEqual(self.engine.tracker.start_position, (315, 400))
         self.assertIn("자리 고쳐 놓기", self.engine.auto_guide_text(self.clock))
 
-    def putt(self, end=(700, 400)):
+    def putt(self, end=(700, 400), step_px=40):
         x = START[0]
         while x < end[0]:
-            x = min(end[0], x + 40)
+            x = min(end[0], x + step_px)
             self.step(ball=(x, end[1]))
         self.wait(1.0)
         self.assertEqual(self.engine.tracker.state, TrackerState.FINISHED)
@@ -257,7 +257,7 @@ class AutoEngineTests(AutoEngineTestCase):
 
     def test_short_putt_ending_in_zone_does_not_rearm_by_itself(self):
         self.arm()
-        self.putt(end=(340, 400))  # 40px = 약 180mm: 퍼팅이지만 시작 구역 안에서 멈춤
+        self.putt(end=(340, 400), step_px=8)  # 40px = 약 180mm: 퍼팅이지만 시작 구역 안에서 멈춤 (점 6개)
         self.assertEqual(len(self.events("RESULT")), 1)
         self.wait(3.0)
         self.assertEqual(self.engine.tracker.state, TrackerState.FINISHED)  # 그대로 두면 다음 준비 안 함

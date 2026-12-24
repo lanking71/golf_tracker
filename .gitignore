@@ -22,3 +22,7 @@ config/settings.sim.json
 
 # 44단계: ElevenLabs API 키 등 비밀 값 (git에 올리지 않는다)
 .env
+
+# 현장 PC에서 가져온 로그 (분석용, git에 올리지 않는다)
+log/
+field_logs/

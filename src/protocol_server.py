@@ -16,6 +16,8 @@ command_received 시그널을 받는 쪽(protocol_handler)이 정한다.
 
 import json
 import logging
+import socket
+import time
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QTcpServer, QTcpSocket
@@ -25,6 +27,35 @@ from src.config import load_settings
 # config/settings.json에 "protocol" 항목이 없을 때 쓸 기본값
 DEFAULT_ENABLED = True
 DEFAULT_PORT = 9000
+# 포트를 못 열었을 때, 그 포트를 쓰는 프로그램이 비전엔진인지 확인하며 기다리는 최대 시간(초)
+PROBE_TIMEOUT_S = 1.5
+PROBE_MAX_BYTES = 1024 * 1024  # 인사말(HELLO) 한 줄로는 충분히 큰 크기 (상대가 끝없이 보내도 멈추게)
+
+
+def is_vision_engine_on_port(port: int, timeout_s: float = PROBE_TIMEOUT_S) -> bool:
+    """이 PC의 port를 이미 쓰고 있는 프로그램이 비전엔진이면 True.
+
+    비전엔진은 접속하자마자 {"cmd": "HELLO", ...} 한 줄을 보낸다 (docs/PROTOCOL.md).
+    그래서 한 번 접속해 보고 첫 줄이 HELLO인지 본다. 접속이 안 되거나, 시간 안에 답이 없거나,
+    다른 내용이 오면 비전엔진이라고 확인할 수 없으므로 False.
+    """
+    deadline = time.monotonic() + timeout_s
+    data = b""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout_s) as sock:
+            while b"\n" not in data and len(data) < PROBE_MAX_BYTES:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                sock.settimeout(left)
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return False
+                data += chunk
+        message = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+    except (OSError, ValueError):  # ValueError: JSON이 아니거나 글자가 깨짐
+        return False
+    return isinstance(message, dict) and message.get("cmd") == "HELLO"
 
 logger = logging.getLogger("protocol")
 

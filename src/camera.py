@@ -187,6 +187,8 @@ class Camera:
         self._waiting_first_frame = True
         # 마지막으로 돌려준 사진을 받은 시각 (time.time() 기준). 엔진이 속도 계산 시각으로 쓴다.
         self.last_frame_time: float | None = None
+        # 마지막으로 열기·읽기에 실패한 이유 (엔진이 로그에 남긴다). 실패한 적이 없으면 None
+        self.last_error: str | None = None
 
         # settings를 직접 넘기지 않으면 config/settings.json에서 읽는다.
         loaded = settings if settings is not None else load_settings().get("camera", {})
@@ -209,6 +211,10 @@ class Camera:
         capture = cv2.VideoCapture(self._camera_index, cv2.CAP_DSHOW, params)
         if not capture.isOpened():
             capture.release()
+            # OpenCV는 실패했다는 것만 알려 주고 자세한 원인은 주지 않는다
+            self.last_error = (
+                f"카메라 {self._camera_index}번 장치를 열 수 없음 (연결이 안 됐거나 다른 프로그램이 사용 중일 수 있음)"
+            )
             return False
 
         self._capture = capture
@@ -298,19 +304,32 @@ class Camera:
             timeout = FIRST_FRAME_WAIT_TIMEOUT_S if self._waiting_first_frame else FRAME_WAIT_TIMEOUT_S
             result = self._reader.take(timeout)
             if result is None:
+                self.last_error = self._read_error_text(timeout)
                 return None
             frame, received_at = result
         else:
             if not self._capture.isOpened():
+                self.last_error = "카메라 장치가 닫혀 있음"
                 return None
             ok, frame = self._capture.read()
             received_at = time.time()
             if not ok:
+                self.last_error = self._read_error_text(None)
                 return None
 
         self._waiting_first_frame = False
         self.last_frame_time = received_at
         return frame
+
+    def _read_error_text(self, timeout: float | None) -> str:
+        """사진을 못 받은 이유를 로그용 문구로 만든다. timeout: 기다린 시간(초), 기다리지 않았으면 None."""
+        if self._waiting_first_frame:
+            where = "카메라는 열렸지만 첫 사진이 오지 않음"
+        else:
+            where = "사용 중에 사진이 끊김"
+        if timeout is None or (self._reader is not None and self._reader.failed):
+            return f"{where} (읽기 실패)"
+        return f"{where} ({timeout:.0f}초 기다림)"
 
     def take_stats(self) -> dict | None:
         """읽기 스레드 통계(받은 사진 수, 놓친 사진 수)를 돌려주고 비운다. 스레드가 없으면 None."""

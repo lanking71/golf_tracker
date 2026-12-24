@@ -114,6 +114,19 @@ class TrajectoryPoint:
     timestamp: float  # time.time() 값
 
 
+# 짧은 궤적 거르기 (현장 로그 2026-12-24: 점 2~4개짜리 결과 35건이 저장·전송됨)
+DEFAULT_SHORT_TRACK_MAX_POINTS = 4  # 점이 이 개수 이하면 '짧은 궤적' (0이면 거르지 않음)
+DEFAULT_SHORT_TRACK_MIN_DISTANCE_MM = 300.0  # 짧은 궤적의 화면 이탈은 시작점에서 이만큼 갔어야 결과로 본다
+
+
+def _number_setting(settings: dict, key: str, default: float) -> float:
+    """설정에서 0 이상인 숫자를 읽는다. 없거나 잘못된 값(글자, 음수 등)이면 기본값."""
+    value = settings.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return default
+    return value
+
+
 class Tracker:
     """다섯 가지 상태를 관리하는 상태 기계(state machine)."""
 
@@ -189,6 +202,13 @@ class Tracker:
         self._stop_threshold = loaded.get("stop_threshold", DEFAULT_STOP_THRESHOLD)
         self._stop_duration = loaded.get("stop_duration", DEFAULT_STOP_DURATION)
         self._lost_duration = loaded.get("lost_duration", DEFAULT_LOST_DURATION)
+        # 짧은 궤적 거르기 기준 (엔진의 _discard_short_track이 쓴다)
+        self.short_track_max_points = _number_setting(
+            loaded, "short_track_max_points", DEFAULT_SHORT_TRACK_MAX_POINTS
+        )
+        self.short_track_min_distance_mm = _number_setting(
+            loaded, "short_track_min_distance_mm", DEFAULT_SHORT_TRACK_MIN_DISTANCE_MM
+        )
         self._arm_move_distance = loaded.get("arm_move_distance", DEFAULT_ARM_MOVE_DISTANCE)
         # 25단계: mm 기준 이동 거리 (캘리브레이션이 있을 때 위의 px 값 대신 쓴다).
         # 설정에 null을 넣으면 mm 기준을 쓰지 않고 px 값만 쓴다.
@@ -252,6 +272,10 @@ class Tracker:
     def max_jump_threshold(self, point) -> float:
         """이 거리(px) 이상 떨어지면 오검출 의심 (궤적 패널이 선을 끊는 기준이기도 하다)."""
         return self._distance_px(point, self.max_jump_distance, self._max_jump_distance_mm)
+
+    def is_short_track(self) -> bool:
+        """기록된 점이 short_track_max_points개 이하인지 (0이면 이 기능을 끈 것이라 항상 False)."""
+        return 0 < len(self.trajectory) <= self.short_track_max_points
 
     def can(self, action: str) -> bool:
         """지금 상태에서 이 동작을 해도 되는지 확인한다. (버튼 활성화 여부에 사용)"""

@@ -81,8 +81,8 @@ from src.static_objects import (
     static_settings,
 )
 from src.protocol_handler import ProtocolHandler
-from src.protocol_server import ProtocolServer
-from src.stats import compute_trajectory_stats
+from src.protocol_server import ProtocolServer, is_vision_engine_on_port
+from src.stats import compute_launch, compute_trajectory_stats
 from src.storage import Storage
 from src.tracker import HOLE_REASON, LOST_REASON, STOP_REASON, Tracker, TrackerState, TrajectoryPoint
 
@@ -101,6 +101,10 @@ DEFAULT_STATS_INTERVAL_S = 10
 # (그 사이 요약은 DEBUG). 현장 로그(2026-12-14): 밤새 10초마다 쌓인 요약이 1MB x 4개 파일을 다 채워서
 # 낮에 있었던 퍼팅 기록(추적 시작·가짜 출발·다른 공 맞힘 등)이 모두 밀려 지워졌다.
 IDLE_STATS_LOG_S = 300
+
+# 카메라 연결 실패 로그: 처음 몇 번은 매번, 그 뒤에는 이 횟수마다 한 번만 남긴다 (1초마다 재시도해서 로그가 넘치지 않게)
+CAMERA_FAIL_LOG_FIRST = 3
+CAMERA_FAIL_LOG_EVERY = 30
 
 # 25단계: 홀인 판정 기본값 (config/settings.json의 "hole" 항목에 값이 없을 때)
 DEFAULT_HOLE_SETTINGS = {
@@ -368,6 +372,11 @@ class VisionEngine(QObject):
         # 방금 프레임에서 공을 찾긴 했지만 매트 밖이라 무시했는지
         self.last_detection_outside_mat = False
 
+        # start()가 실패한 이유 (화면 모드의 안내 창에 보여준다). 실패하지 않았으면 None
+        self.start_error: str | None = None
+        # 카메라 연결에 연속으로 실패한 횟수 (영상을 받으면 0으로 돌아간다)
+        self._camera_failures = 0
+
         # True면 검출·추적을 건너뛰고 프레임만 화면에 넘긴다 (HSV 튜닝 미리보기용)
         self.detection_paused = False
 
@@ -402,8 +411,10 @@ class VisionEngine(QObject):
         """TCP 서버를 열고 프레임 처리를 시작한다.
 
         반환값: 통신이 꺼져 있거나(설정) 서버를 정상적으로 열었으면 True,
-        열어야 하는데 포트를 못 열었으면(이미 사용 중 등) False.
+        열어야 하는데 포트를 못 열었으면(이미 사용 중 등) False. 이때는 카메라도 열지 않는다
+        (부르는 쪽이 프로그램을 끝낸다 - src/app.py). 이유는 start_error에 남는다.
         """
+        self.start_error = None
         self.protocol_server.start()
         server = self.protocol_server
         if not server.enabled:
@@ -411,11 +422,18 @@ class VisionEngine(QObject):
         elif server.is_listening():
             logger.info("엔진 시작 - 통신 대기 중 (TCP 포트 %d)", server.port)
         else:
-            logger.error(
-                "엔진 시작 실패 - 통신 포트 %d을(를) 열 수 없습니다. 같은 프로그램이 이미 실행 중이거나 "
-                "다른 프로그램이 포트를 쓰고 있을 수 있습니다.",
-                server.port,
-            )
+            # 누가 포트를 쓰고 있는지 확인해서 분명히 남긴다 (현장 2026-12-24: 이유를 알 수 없었다)
+            if is_vision_engine_on_port(server.port):
+                why = "다른 비전엔진이 이미 실행 중입니다. 먼저 켜진 볼 트래커를 끄고 다시 실행하세요."
+            else:
+                why = (
+                    "다른 프로그램이 이 포트를 쓰고 있습니다. 그 프로그램을 끄거나 "
+                    "config/settings.json의 protocol.port를 바꾸세요."
+                )
+            self.start_error = f"통신 포트 {server.port}을(를) 열 수 없습니다. {why}"
+            logger.error("엔진 시작 실패 - %s 프로그램을 종료합니다.", self.start_error)
+            self.changed.emit()
+            return False
         self._stats_since = time.perf_counter()
         self._timer.start()
         if self._stats_timer is not None:
@@ -605,6 +623,9 @@ class VisionEngine(QObject):
         elif finish_reason in (STOP_REASON, LOST_REASON) and self._check_ended_at_start(finish_reason):
             # 44단계: 시작점 바로 그 자리에서 멈췄거나 사라졌다 = 공은 출발하지 않았다 (퍼터가 왔다 갔다 함·퍼터가 공을 가림)
             # -> 결과 없이 다시 추적 대기
+            finish_reason = None
+        elif finish_reason is not None and self._discard_short_track(finish_reason):
+            # 점이 몇 개뿐인 믿을 수 없는 궤적이었다 -> 결과를 저장·전송하지 않고 다음 공을 기다린다
             finish_reason = None
 
         if was_armed and self.tracker.state == TrackerState.TRACKING:
@@ -898,12 +919,8 @@ class VisionEngine(QObject):
                 self.tracker.finish_hole,
                 f"({last_mm[0]:.0f}, {last_mm[1]:.0f})mm" if last_mm else f"{last}px",
             )
-        stop = self.tracker.stop_position
         logger.info(
-            "추적 종료 (%s) - 기록된 점 %d개, 끝 위치 %s",
-            reason,
-            len(self.tracker.trajectory),
-            _mm_text(self.calibration.pixel_to_real(*stop) if stop is not None else None),
+            "추적 종료 (%s) - 기록된 점 %d개, 끝 위치 %s", reason, len(self.tracker.trajectory), self._end_text(reason)
         )
         self.protocol_handler.on_finished(reason)
         if self._auto_active():
@@ -923,6 +940,83 @@ class VisionEngine(QObject):
                     logger.info("자동 흐름: 결과를 저장하지 못함 (%s)", status)
         self.tracking_finished.emit(reason)
 
+    def _end_text(self, reason: str) -> str:
+        """추적이 끝난 위치를 로그용 문구로 만든다.
+
+        화면 이탈은 멈춘 위치가 없으므로 사라지기 직전에 마지막으로 본 위치를 쓴다. 매트 가장자리까지의
+        거리도 함께 남겨서, 매트 밖으로 나간 것(가장자리 근처)과 중간에 놓친 것을 로그로 구분할 수 있게 한다.
+        """
+        if reason != LOST_REASON:
+            stop = self.tracker.stop_position
+            return _mm_text(self.calibration.pixel_to_real(*stop) if stop is not None else None)
+        last = self.tracker.last_seen_position
+        last_mm = self.calibration.pixel_to_real(*last) if last is not None else None
+        if last_mm is None:
+            return _mm_text(None)
+        x, y = last_mm
+        edge = min(x, y, self.calibration.mat_width_mm - x, self.calibration.mat_height_mm - y)
+        return f"{_mm_text(last_mm)} (사라지기 직전 위치, 매트 가장자리까지 {max(0.0, edge):.0f}mm)"
+
+    def _discard_short_track(self, reason: str) -> bool:
+        """방금 끝난 추적이 점 몇 개뿐인 믿을 수 없는 궤적이면 결과 없이 버린다. 버렸으면 True.
+
+        왜 필요한가 (현장 로그 2026-12-24): 점 2~4개짜리 결과 35건이 저장되고 앱에도 전송됐다.
+        점이 tracking.short_track_max_points(기본 4)개 이하일 때, 끝난 이유에 따라 이렇게 판단한다.
+          - 정지: 버린다. 진짜로 굴러가다 멈춘 공은 10mm마다 점이 남아서 점이 훨씬 많다.
+          - 화면 이탈: 마지막으로 본 위치가 시작점에서 short_track_min_distance_mm(기본 300mm) 미만이면 버린다.
+          - 홀인: 출발 속도가 LAUNCH_MAX_SPEED_MM_S(있을 수 없는 속도)를 넘을 때만 버린다. 그 밖의 홀인은 살린다.
+            (2026-12-22 20:38:18: 매트에 놓여 있던 다른 공을 8363mm/s로 굴러간 공으로 착각해 가짜 홀인이 됐다)
+        버리면 앱에는 RESULT 대신 TRACK CANCEL(reason "SHORT_TRACK")을 보내고 다음 공을 기다린다.
+        """
+        tracker = self.tracker
+        if not tracker.is_short_track() or not self.calibration.is_calibrated():
+            return False
+        start = tracker.start_position
+        if reason == HOLE_REASON:
+            # 로그·앱에 나가는 출발 속도(TRACK LAUNCH)와 같은 방법으로 계산한다
+            launch = compute_launch(self.trajectory_to_real(), self.protocol_handler.launch_window_s, final=True)
+            if launch is None or launch.speed <= LAUNCH_MAX_SPEED_MM_S:
+                return False
+            why = f"출발 속도 {launch.speed:.0f}mm/s가 최대 {LAUNCH_MAX_SPEED_MM_S:.0f}mm/s를 넘음"
+        elif reason == LOST_REASON:
+            last = tracker.last_seen_position
+            if start is None or last is None:
+                return False
+            start_mm = self.calibration.pixel_to_real(*start)
+            last_mm = self.calibration.pixel_to_real(*last)
+            moved = math.hypot(last_mm[0] - start_mm[0], last_mm[1] - start_mm[1])
+            if moved >= tracker.short_track_min_distance_mm:
+                return False
+            why = f"시작점에서 {moved:.0f}mm만 이동 (기준 {tracker.short_track_min_distance_mm:.0f}mm)"
+        else:
+            why = "굴러가다 멈춘 공으로 보기에는 점이 너무 적음"
+        logger.info(
+            "짧은 궤적을 버림 (%s) - 기록된 점 %d개, 끝 위치 %s, 이유: %s - 결과를 저장·전송하지 않습니다",
+            reason,
+            len(tracker.trajectory),
+            self._end_text(reason),
+            why,
+        )
+        self.protocol_handler.on_tracking_cancelled("SHORT_TRACK")
+        if self._auto_active() or start is None:
+            # 자동 흐름: 시작점을 지우고 READY로 -> 시작 구역에 공이 놓이면(또는 이미 있으면) 바로 다시 준비된다
+            tracker.reset_trajectory()
+        else:
+            # 앱·버튼으로 직접 준비하는 방식: 시작점은 남겨서 '추적 준비'(ADD)만 다시 하면 되게 한다
+            tracker.register_start_position(*start)
+        self.auto.reset()
+        self.search.reset()
+        # 이번 추적에서 쓰던 기억을 비운다 (다음 퍼팅을 새로 판단하게)
+        self._launch_prev = None
+        self._idle_ball = None
+        self._armed_seen_at = None
+        self._home_frames = None
+        self._auto_notice = ("궤적이 너무 짧아 결과에서 뺐습니다 - 공을 시작 구역에 놓으세요", self._clock_hint or time.time())
+        self.auto_changed.emit()
+        self.trajectory_updated.emit()
+        self.changed.emit()
+        return True
+
     def _read_frame(self, now: float):
         """카메라에서 프레임을 읽는다. 못 읽으면 None.
 
@@ -935,18 +1029,28 @@ class VisionEngine(QObject):
                 return None  # 아직 다시 시도할 때가 아니다
             self._last_open_attempt = now
             if not self.camera.open():
-                logger.debug("카메라를 열지 못함")
+                self._log_camera_failure()
                 self.camera_unavailable.emit()
                 return None
 
         frame = self.camera.read_frame()
         if frame is None:
             # 읽기에 실패했다면 연결이 끊긴 것으로 보고 장치를 반납한 뒤 재연결을 기다린다.
+            self._log_camera_failure()
             self.camera.release()
             self._last_open_attempt = now
             self.camera_unavailable.emit()
             return None
         return frame
+
+    def _log_camera_failure(self) -> None:
+        """카메라 연결 실패를 이유·횟수와 함께 남긴다 (처음 3번은 매번, 그 뒤에는 30번마다)."""
+        self._camera_failures += 1
+        count = self._camera_failures
+        if count > CAMERA_FAIL_LOG_FIRST and count % CAMERA_FAIL_LOG_EVERY != 0:
+            return
+        reason = getattr(self.camera, "last_error", None) or "이유를 알 수 없음"
+        logger.info("카메라 연결 실패 %d번째 - %s", count, reason)
 
     def _on_no_frame(self, now: float) -> None:
         """카메라 프레임을 못 얻었을 때: 검출 상태를 비우고 알린다."""
@@ -962,12 +1066,17 @@ class VisionEngine(QObject):
         if self.tracker.state == TrackerState.TRACKING:
             finish_reason = self.tracker.update_detection(None, None, now)
             if finish_reason is not None:
-                self.protocol_handler.on_frame(None, now)  # STATUS(FINISHED)가 RESULT보다 먼저 간다
-                self._finish_tracking(finish_reason)
+                discarded = self._discard_short_track(finish_reason)
+                self.protocol_handler.on_frame(None, now)  # STATUS(FINISHED)가 RESULT보다 먼저 간다 (버렸으면 READY)
+                if not discarded:
+                    self._finish_tracking(finish_reason)
 
     def _set_camera_ok(self, ok: bool) -> None:
         """카메라 수신 상태를 갱신하고, 바뀌었을 때만 로그·앱 이벤트(CAMERA)·시그널로 알린다."""
         self.camera_ok = ok
+        if ok and self._camera_failures:
+            logger.info("카메라 연결 복구 - 실패 %d번 뒤 영상을 다시 받습니다", self._camera_failures)
+            self._camera_failures = 0
         if self._camera_reported == ok:
             return
         self._camera_reported = ok

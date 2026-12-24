@@ -89,7 +89,7 @@ def run_headless(sim: bool = False) -> int:
 def run_ui(sim: bool = False) -> int:
     """엔진 + 설정·확인용 화면을 함께 실행한다. 종료 코드를 돌려준다."""
     # 화면 관련 모듈은 여기서 가져온다 (헤드리스 실행에서는 QtWidgets를 불러오지 않는다).
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
 
     from src.ui.main_window import MainWindow
 
@@ -101,9 +101,13 @@ def run_ui(sim: bool = False) -> int:
     window = MainWindow(engine)
     app.aboutToQuit.connect(engine.shutdown)
 
-    # 통신 포트를 못 열어도 화면 모드에서는 종료하지 않는다 (화면 상단에
-    # '포트 사용 불가'가 표시되고, 설정 창에서 포트를 바꿀 수 있다).
-    engine.start()
+    # 통신 포트를 못 열었으면 화면 모드도 종료한다. 예전에는 화면만 떠 있어서, 먼저 켜진 엔진이 카메라까지
+    # 잡고 있으면 이유를 모른 채 '카메라 영상 없음' 화면만 보였다 (현장 2026-12-24).
+    # 창이 말없이 사라지면 이유를 알 수 없으므로 안내 창을 먼저 보여준다.
+    if not engine.start():
+        engine.shutdown()
+        QMessageBox.critical(None, "볼 트래커를 시작할 수 없습니다", engine.start_error or "통신 포트를 열 수 없습니다.")
+        return 2
     window.show()
     return app.exec()
 

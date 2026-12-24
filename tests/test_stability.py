@@ -111,6 +111,8 @@ class CameraLossDuringTrackingTests(StabilityTestCase):
 
     def test_tracking_ends_with_lost_when_camera_stays_down(self):
         self.start_tracking()
+        for x in (600, 640, 680, 720):  # 짧은 궤적(점 4개 이하)으로 버려지지 않을 만큼 굴러간다
+            self.step(ball=(x, 400))
         self.camera.available = False
         self.camera.release()
         for _ in range(8):  # 0.5초씩 4초 (공이 안 보이는 시간 기준 lost_duration 2초)

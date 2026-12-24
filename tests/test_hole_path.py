@@ -132,7 +132,7 @@ class HoleInDisplayTests(HolePathTests):
     def test_stop_has_no_white_dot(self):
         from src.ui.main_window import TRAJECTORY_CURRENT_COLOR_BGR
 
-        self.roll([1400, 1600, 1800, 2000], y_mm=HOLE_MM[1] + 500)
+        self.roll([1400, 1500, 1600, 1700, 1800, 1900, 2000], y_mm=HOLE_MM[1] + 500)
         for _ in range(15):
             self.step()  # 2000mm에서 멈춤
         self.assertEqual(self.engine.tracker.state, TrackerState.FINISHED)
