@@ -12,6 +12,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from collections import deque
 
 # 27단계: 화면(위젯) 테스트도 함께 돌리므로 QCoreApplication 대신 QApplication을 만든다.
 # 실제 창을 띄우지 않도록 'offscreen'(화면 없는) 방식으로 그린다. QApplication은 반드시
@@ -32,6 +33,11 @@ qt_app = QApplication.instance() or QApplication([])
 logging.getLogger().addHandler(logging.NullHandler())
 
 
+# 처리 결과(사진 포함, 한 장에 약 2.8MB)를 최근 몇 장까지 남길지. 전부 모으면 테스트 파일 하나가 메모리를
+# 7GB까지 써서, 여러 개를 함께 돌릴 때 메모리 부족으로 엉뚱한 테스트가 실패했다 (2026-12-24).
+RECENT_FRAMES = 10
+
+
 class EngineTestCase(unittest.TestCase):
     """엔진 테스트의 공통 준비: 임시 설정 + 가짜 카메라 + 시그널 기록."""
 
@@ -50,7 +56,7 @@ class EngineTestCase(unittest.TestCase):
         self.engine.camera_retry_interval = 0
 
         # 엔진이 보내는 시그널을 모아 둔다
-        self.frames = []
+        self.frames = deque(maxlen=RECENT_FRAMES)  # 최근 결과만 남긴다 (오래된 것부터 자동으로 버려진다)
         self.finished = []
         self.trajectory_updates = []
         self.camera_lost = []
