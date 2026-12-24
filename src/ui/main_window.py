@@ -218,6 +218,8 @@ MAGNIFIER_CROSS_GAP = 7
 # 카메라가 사진을 압축(MJPG)해서 보내 생기는 잡티·깨짐과 흔들림을 줄여 모서리·컵을 또렷하게 보이게 한다.
 CLEAN_VIEW_ALPHA = 0.25
 MAGNIFIER_CROSS_COLOR_BGR = (0, 0, 255)  # 돋보기 가운데 십자선 (빨강)
+MAGNIFIER_CROSS_EDGE_BGR = (0, 0, 0)  # 십자선 둘레의 어두운 테두리 (밝은 점·녹색 매트 어디서나 보이게)
+MAGNIFIER_CROSS_HALF = 1  # 빨간 선 굵기의 절반: 가운데 1px + 양쪽 1px씩 = 3px. 테두리는 그 바깥으로 1px 더
 # 자동 검출 '제안' 모서리 표시 색 (하늘색 - 확정된 골드 모서리와 구분)
 PROPOSAL_COLOR_BGR = (255, 200, 0)
 # 드래그 중인 점 표시 색 (빨강)
@@ -1407,12 +1409,7 @@ class MainWindow(QMainWindow):
         padded = cv2.copyMakeBorder(frame, half, half, half, half, cv2.BORDER_CONSTANT, value=(0, 0, 0))
         crop = padded[y : y + 2 * half, x : x + 2 * half]
         zoomed = _enhance_for_magnifier(crop)
-        center = MAGNIFIER_SIZE // 2
-        gap = MAGNIFIER_CROSS_GAP
-        # 십자선: 가운데는 비워서 찍을 점(모서리 흰 점)이 가려지지 않게
-        for a, b in (((center, 0), (center, center - gap)), ((center, center + gap), (center, MAGNIFIER_SIZE)),
-                     ((0, center), (center - gap, center)), ((center + gap, center), (MAGNIFIER_SIZE, center))):
-            cv2.line(zoomed, a, b, MAGNIFIER_CROSS_COLOR_BGR, 1)
+        _draw_magnifier_cross(zoomed)
         rgb = cv2.cvtColor(zoomed, cv2.COLOR_BGR2RGB)
         image = QImage(rgb.data, MAGNIFIER_SIZE, MAGNIFIER_SIZE, 3 * MAGNIFIER_SIZE, QImage.Format_RGB888).copy()
         self.magnifier.setPixmap(QPixmap.fromImage(image))
@@ -2575,6 +2572,24 @@ class MainWindow(QMainWindow):
             self.records_dialog.close()
         self.engine.marker.manual_allowed = False  # 클릭할 화면이 없어졌다
         super().closeEvent(event)
+
+
+def _draw_magnifier_cross(image) -> None:
+    """돋보기 가운데를 가리키는 십자선 (빨강 3px + 어두운 테두리 1px). image를 그 자리에서 고친다.
+
+    가운데(MAGNIFIER_CROSS_GAP 안쪽)는 비워서 찍을 점이 가려지지 않게 한다.
+    굵은 cv2.line은 끝이 둥글게 튀어나와 빈 곳을 침범하므로, 네모로 칠해서 끝을 정확히 맞춘다.
+    """
+    height, width = image.shape[:2]
+    cx, cy, gap = width // 2, height // 2, MAGNIFIER_CROSS_GAP
+    # 테두리를 먼저 칠하고, 그 위에 더 가늘고 짧은(안쪽 끝도 1px 짧은) 빨간 선을 칠한다
+    for color, half, near in ((MAGNIFIER_CROSS_EDGE_BGR, MAGNIFIER_CROSS_HALF + 1, gap),
+                              (MAGNIFIER_CROSS_COLOR_BGR, MAGNIFIER_CROSS_HALF, gap + 1)):
+        columns, rows = slice(cx - half, cx + half + 1), slice(cy - half, cy + half + 1)
+        image[: cy - near + 1, columns] = color  # 위
+        image[cy + near :, columns] = color  # 아래
+        image[rows, : cx - near + 1] = color  # 왼쪽
+        image[rows, cx + near :] = color  # 오른쪽
 
 
 def _enhance_for_magnifier(crop):

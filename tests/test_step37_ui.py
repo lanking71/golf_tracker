@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QMessageBox, QScrollArea
 from src.config import load_settings
 from src.static_objects import StaticObject, hole_numbers_mm
 from src.tracker import TrackerState
-from src.ui.main_window import MAGNIFIER_SIZE, VIEW_CAMERA, MainWindow, _enhance_for_magnifier
+from src.ui.main_window import MAGNIFIER_SIZE, VIEW_CAMERA, MainWindow, _draw_magnifier_cross, _enhance_for_magnifier
 from tests.base import EngineTestCase, qt_app
 from tests.fake_camera import MAT_CORNERS
 
@@ -45,6 +45,19 @@ class ClearStaticTests(EngineTestCase):
     def test_hole_numbers_mm(self):
         # 위 줄 왼쪽부터, 같은 높이(50mm 이내)는 왼쪽 -> 오른쪽
         self.assertEqual(hole_numbers_mm([(3000, 1500), (1000, 1520), (2000, 300)]), [3, 2, 1])
+
+
+class MagnifierCrossTests(unittest.TestCase):
+    def test_thick_red_lines_with_dark_edge_and_open_center(self):
+        image = np.full((240, 240, 3), 200, np.uint8)
+        _draw_magnifier_cross(image)
+        red, dark, plain = [0, 0, 255], [0, 0, 0], [200, 200, 200]
+        want = [plain, dark, red, red, red, dark, plain]
+        for near, far in ((0, 111), (129, 239)):
+            for at in (near, far):
+                self.assertEqual(image[at, 117:124].tolist(), want)  # 세로선을 가로로 자른 모습
+                self.assertEqual(image[117:124, at].tolist(), want)  # 가로선을 세로로 자른 모습
+        self.assertTrue((image[114:127, 114:127] == 200).all())  # 가운데는 예전처럼 비어 있다
 
 
 class WindowTests(EngineTestCase):
