@@ -66,6 +66,7 @@ from src.detector import (
 )
 from src.lens import FramePreprocessor
 from src.lens_fit import LensFitResult, fit_lens_from_mat
+from src.marker_link import PROCESSING_CHANGED, MarkerLink
 from src.parked_balls import ParkedBallMemory
 from src.picture_ball import CHANGED, FOUND, NOTHING, find_new_balls
 from src.search import EMPTY_ROI, SearchPlan, SearchPlanner, _square_roi
@@ -354,6 +355,9 @@ class VisionEngine(QObject):
         )
         # 명령은 보낸 앱의 소켓과 함께 핸들러로 가서, 응답이 그 앱에만 돌아간다.
         self.protocol_server.command_received.connect(self.protocol_handler.handle)
+        # 마커(흰 점) 캘리브레이션. 앱이 시작하기 전에는 아무 일도 하지 않는다 (src/marker_link.py)
+        self.marker = MarkerLink(self, self.protocol_server.send_to)
+        self.protocol_server.client_disconnected.connect(self.marker.on_client_disconnected)
         # 새 앱이 접속하면 인사(HELLO)와 현재 상태를 보낸다.
         self.protocol_server.client_connected.connect(self.protocol_handler.on_client_connected)
         # 40단계: 홀컵·시작 구역·매트 크기가 바뀌었을 수 있는 알림이 오면 핸들러가 비교해서,
@@ -510,6 +514,7 @@ class VisionEngine(QObject):
         self._timer.stop()
         if self._stats_timer is not None:
             self._stats_timer.stop()
+        self.marker.cancel("cancelled")  # 저장하지 않고 끝낸다 (앱에 알리려고 서버를 닫기 전에 한다)
         self.protocol_server.stop()
         self.camera.release()
         logger.info("엔진 종료")
@@ -548,6 +553,10 @@ class VisionEngine(QObject):
                 self._last_error_log = now
                 logger.exception("프레임 처리 중 오류 (누적 %d번) - 엔진은 계속 동작합니다", self.error_count)
 
+        if self.marker.active:
+            # 카메라가 끊기거나 위에서 오류가 나도 마커 캘리브레이션의 시간 초과는 계속 잰다
+            self.marker.tick(now)
+
         if processed:
             # 처리 시간은 '프레임을 받은 뒤부터' 잰다. 카메라를 열거나 다음 프레임을 기다리는
             # 시간은 엔진이 어쩔 수 없는 시간이라 섞으면 엔진이 느려졌는지 알 수 없다.
@@ -584,6 +593,16 @@ class VisionEngine(QObject):
         self.last_raw_frame = frame
         self._set_camera_ok(True)
         self.frame_count += 1
+
+        if self.marker.active:
+            # 마커 캘리브레이션 중: 공 검출·추적을 쉬고 사진만 넘긴다 (비춘 점을 공으로 보지 않게)
+            self.last_detection = None
+            self.last_detection_outside_mat = False
+            self.marker.add_frame(frame, now)
+            self._update_parked_balls(frame, now)  # CALIBRATING이므로 기억한 공 자리를 비운다
+            self.protocol_handler.on_frame(None, now)
+            self.frame_processed.emit(FrameResult(frame, None, None, False, now, paused=self.detection_paused))
+            return True
 
         if self.detection_paused:
             # HSV 튜닝 중에는 검출·추적을 하지 않는다 (화면이 마스크 미리보기를 그린다).
@@ -849,6 +868,7 @@ class VisionEngine(QObject):
                 if self.calibration.is_calibrated():
                     self.start_static_scan(SCAN_AUTO, now=self._clock_hint)
             return
+        self.marker.cancel(PROCESSING_CHANGED)  # 진행 중인 마커 캘리브레이션은 더 쓸 수 없다
         self._validate_static_objects()
 
         if not self._k1_previewing:
@@ -1295,13 +1315,17 @@ class VisionEngine(QObject):
         self.calibration_proposal = [tuple(c) for c in corners]
         return CALIBRATION_PROPOSED
 
+    def _picking_corners(self) -> bool:
+        """화면에서 모서리를 찍는 중인지. 마커 캘리브레이션 중(역시 CALIBRATING)에는 모서리를 건드리면 안 된다."""
+        return self.tracker.state == TrackerState.CALIBRATING and not self.marker.active
+
     def finish_calibration(self) -> bool:
         """41단계: 화면의 '캘리브레이션 완료' - 모서리 지정을 끝내고 준비(READY)로 간다. 끝냈으면 True.
 
         4점이 저장된(캘리브레이션이 유효한) 상태에서만 된다. 자동 흐름이면 이어서 공을 시작 구역에
         놓으면 바로 추적 대기(ARMED)가 된다.
         """
-        if self.tracker.state != TrackerState.CALIBRATING or not self.calibration.is_calibrated():
+        if not self._picking_corners() or not self.calibration.is_calibrated():
             return False
         self.calibration_proposal = None
         self.corner_problem = None
@@ -1316,7 +1340,7 @@ class VisionEngine(QObject):
 
     def accept_calibration_proposal(self) -> bool:
         """'이 모서리로 확정': 자동 검출 제안을 실제 캘리브레이션으로 적용하고 저장한다."""
-        if self.tracker.state != TrackerState.CALIBRATING or self.calibration_proposal is None:
+        if not self._picking_corners() or self.calibration_proposal is None:
             return False
         proposal = [list(c) for c in self.calibration_proposal]
         self.calibration_proposal = None  # 확정하든 거절되든 제안은 여기서 끝난다
@@ -1343,7 +1367,7 @@ class VisionEngine(QObject):
         - 문제가 있으면 저장하지 않고 4점을 모두 지운 뒤 False를 돌려준다. 이유 코드는
           corner_problem에 남는다 (화면이 이유를 보여주고 다시 찍게 한다).
         """
-        if self.tracker.state != TrackerState.CALIBRATING:
+        if not self._picking_corners():
             return False
         self.calibration_proposal = None
         if not self.calibration.add_corner(x, y):
@@ -1361,7 +1385,7 @@ class VisionEngine(QObject):
 
     def undo_last_corner(self) -> bool:
         """화면 오른쪽 클릭: 마지막으로 찍은 점을 취소한다 (CALIBRATING 상태일 때만)."""
-        if self.tracker.state != TrackerState.CALIBRATING:
+        if not self._picking_corners():
             return False
         self.corner_problem = None
         self.calibration_notice = None
@@ -1374,7 +1398,7 @@ class VisionEngine(QObject):
         반환: None = 옮김 / 이유 코드 = 옮기지 않음 ("bad_state", "bad_corners",
         "corners_out_of_frame")
         """
-        if self.tracker.state != TrackerState.CALIBRATING or len(self.calibration.corners) != 4:
+        if not self._picking_corners() or len(self.calibration.corners) != 4:
             return "bad_state"
         if not 0 <= index < 4:
             return "bad_corners"
@@ -3568,6 +3592,7 @@ class VisionEngine(QObject):
         old = self.preprocessor.rotate
         if degrees == old:
             return False
+        self.marker.cancel(PROCESSING_CHANGED)  # 진행 중인 마커 캘리브레이션은 더 쓸 수 없다
         flip = (degrees - old) % 360 == 180
         settings = load_settings()
         camera = settings.setdefault("camera", {})
@@ -3729,7 +3754,7 @@ class VisionEngine(QObject):
         추적 대기·추적 중에는 할 수 없다 (False). 이 수집은 공 크기 덩어리도 모두 기억하므로
         반드시 공을 매트에서 치우고 눌러야 한다 (시작점이 등록돼 있으면 그 자리는 뺀다).
         """
-        if self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING):
+        if self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING) or self.marker.active:
             return False
         return self.start_static_scan(SCAN_MANUAL, now=self._clock_hint)
 
@@ -3849,6 +3874,7 @@ class VisionEngine(QObject):
 
     def reload_settings(self) -> None:
         """프로필·매트 설정이 바뀌었을 때 검출기와 캘리브레이션을 새로 불러온다."""
+        self.marker.cancel(PROCESSING_CHANGED)  # 진행 중인 마커 캘리브레이션은 더 쓸 수 없다
         self.reload_detector()
         # 검색 영역 설정도 다시 읽는다 (search.enabled 등)
         self.search = SearchPlanner(load_settings().get("search"))

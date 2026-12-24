@@ -186,6 +186,17 @@
         "drag_speed_per_mm": 6.0,
         "drag_mode": "pull"
     },
+    "marker": {
+        "timeouts_s": {
+            "show": 3.0,
+            "settle": 0.5,
+            "collect": 5.0,
+            "auto_total": 60.0,
+            "choice": 60.0,
+            "click": 180.0,
+            "confirm": 120.0
+        }
+    },
     "voice": {
         "enabled": true,
         "engine_mode": false,

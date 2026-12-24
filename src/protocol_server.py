@@ -68,6 +68,8 @@ class ProtocolServer(QObject):
     command_received = Signal(dict, object)
     # 새 앱이 접속했을 때 발생 (그 앱의 소켓). 인사(HELLO)를 보내는 데 쓴다.
     client_connected = Signal(object)
+    # 앱의 접속이 끊겼을 때 발생 (그 앱의 소켓). 어느 앱이 끊겼는지 알아야 하는 기능(마커 캘리브레이션)이 쓴다.
+    client_disconnected = Signal(object)
     # 앱이 접속하거나 끊겨서 접속자 수가 바뀔 때 발생 (현재 접속자 수)
     client_count_changed = Signal(int)
 
@@ -151,6 +153,7 @@ class ProtocolServer(QObject):
     def _on_disconnected(self, sock: QTcpSocket) -> None:
         self._buffers.pop(sock, None)
         peer = self._peers.pop(sock, "?")
+        self.client_disconnected.emit(sock)
         sock.deleteLater()
         logger.info("컨트롤 접속 끊김: %s (현재 %d대)", peer, len(self._buffers))
         self.client_count_changed.emit(len(self._buffers))

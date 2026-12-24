@@ -237,6 +237,9 @@ class Tracker:
         self._arm_reference: tuple[int, int] | None = None
         # 임시 추적: 공이 움직였지만 아직 퍼팅으로 확정하지 않은 상태. 안에서는 TRACKING과 똑같이 공을 따라가고,
         # 앱·화면에는 shown_... 속성으로 '움직이기 전 모습'을 보여준다 (엔진의 _step_provisional 참고).
+        # 마커(흰 점) 캘리브레이션 중이면 True: 끝날 때까지 다른 동작(시작점 등록·초기화 등)을 모두 막는다 (lock_for_markers)
+        self.calibration_locked = False
+        self._state_before_markers = TrackerState.IDLE
         self.provisional = False
         # 임시 추적을 거쳐 퍼팅으로 확정된 추적인지
         self.confirmed = False
@@ -395,6 +398,8 @@ class Tracker:
 
     def can(self, action: str) -> bool:
         """지금 상태에서 이 동작을 해도 되는지 확인한다. (버튼 활성화 여부에 사용)"""
+        if self.calibration_locked:
+            return False
         return self.state in self.ALLOWED_STATES.get(action, set())
 
     def _transition(self, action: str, to: TrackerState) -> bool:
@@ -406,6 +411,31 @@ class Tracker:
     def calibrate(self) -> bool:
         """'캘리브레이션' 버튼: 매트 모서리 지정을 시작한다."""
         return self._transition("calibrate", TrackerState.CALIBRATING)
+
+    def lock_for_markers(self) -> bool:
+        """마커 캘리브레이션 시작: CALIBRATING으로 가고, 끝날 때까지 다른 동작을 모두 막는다."""
+        before = self.state
+        if not self.calibrate():
+            return False
+        self._state_before_markers = before
+        self.calibration_locked = True
+        return True
+
+    def unlock_after_markers(self, saved: bool, ready: bool) -> None:
+        """마커 캘리브레이션 끝.
+
+        saved: 새 캘리브레이션을 저장했다 -> CALIBRATING에 둔다 (엔진이 이어서 '캘리브레이션 완료'를 한다).
+        아니면 시작 전 상태로 돌아간다. ready=True(전에 캘리브레이션이 있던 자동 흐름)면 READY로 가서 공을 기다린다.
+        시작점과 이전 퍼팅의 궤적은 건드리지 않는다.
+        """
+        if not self.calibration_locked:
+            return
+        self.calibration_locked = False
+        if saved:
+            return
+        self.state = self._state_before_markers
+        if ready and self.state in (TrackerState.IDLE, TrackerState.FINISHED):
+            self.state = TrackerState.READY
 
     def enter_ready(self) -> bool:
         """26단계 자동 흐름: IDLE(또는 앱 ALIGN 직후의 CALIBRATING)에서 바로 READY로 간다 (시작점은 아직 없음)."""
