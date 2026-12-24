@@ -60,6 +60,11 @@ class MarkerTimeouts:
         return cls(**values)
 
 
+# 수동에서 흰 점에 붙지 않은 점의 위치를 어떻게 정했는지 (화면에 알려 준다)
+CLICKED = "clicked"
+DRAGGED = "dragged"
+
+
 class Phase(enum.Enum):
     """지금 무엇을 기다리는지."""
 
@@ -101,6 +106,7 @@ class MarkerSession:
         self.points: dict[int, tuple[float, float]] = {}  # 점 번호 -> 픽셀 중심
         self.spots: dict[int, MarkerSpot] = {}  # 찾은 점의 자세한 값 (클릭 위치를 그대로 쓴 점은 없다)
         self.failures: dict[int, str] = {}  # 점 번호 -> 못 찾은 이유
+        self.placed: dict[int, str] = {}  # 흰 점에 붙지 않은 점 번호 -> CLICKED(클릭한 위치) / DRAGGED(끌어서 옮김)
         self.corners: list | None = None  # 계산한 매트 끝점 (화면에 테두리를 그리는 데 쓴다)
         self.problem: str | None = None
         self.warnings: list[str] = []
@@ -142,6 +148,11 @@ class MarkerSession:
         done = self.points.keys() | self.failures.keys()
         return next((m["no"] for m in self.markers if m["no"] not in done), None)
 
+    @property
+    def can_edit(self) -> bool:
+        """수동에서 지금 점을 찍거나 고칠 수 있는지 (결과가 나온 뒤에도 끝내기 전까지는 고칠 수 있다)."""
+        return self.mode == MANUAL and self.phase in (Phase.CLICK, Phase.CONFIRM, Phase.CHOICE)
+
     def seconds_left(self, now: float) -> float:
         """지금 기다리는 것의 남은 시간(초). 화면에 보여 주는 데 쓴다."""
         return max(0.0, self._deadline - now)
@@ -156,7 +167,7 @@ class MarkerSession:
     # ------------------------------------------------------------------
     def start(self, now: float) -> None:
         """처음 시작하거나(NEW) 처음부터 다시 한다. 끈 사진부터 찍는다."""
-        self.points, self.spots, self.failures = {}, {}, {}
+        self.points, self.spots, self.failures, self.placed = {}, {}, {}, {}
         self.corners, self.problem, self.warnings = None, None, []
         self._off = self._lit = self._all_on = None
         numbers = [m["no"] for m in self.markers]
@@ -294,6 +305,7 @@ class MarkerSession:
         result = snap_to_marker(self._all_on, (x, y), self._diameter_range(), off=self._off)
         if result.spot is None:
             self.points[no] = (float(x), float(y))
+            self.placed[no] = CLICKED
         else:
             self._remember(no, result)
         self._deadline = now + self.timeouts.click
@@ -302,26 +314,36 @@ class MarkerSession:
         return result
 
     def undo_click(self, now: float) -> bool:
-        """마지막 클릭을 취소한다 (화면 오른쪽 클릭). 네 점을 다 찍기 전에만 된다."""
+        """마지막으로 찍은 점 하나를 되돌린다. 네 점을 다 찍어 결과가 나온 뒤에도 되며, 다시 클릭할 차례가 된다."""
         self.tick(now)
-        if self.phase != Phase.CLICK or not self.points:
+        if not self.can_edit or not self.points:
             return False
-        no = max(self.points)
+        no = max(self.points)  # 번호 순서대로 찍으므로 가장 큰 번호가 마지막이다
         del self.points[no]
         self.spots.pop(no, None)
+        self.placed.pop(no, None)
+        self.corners, self.problem, self.warnings = None, None, []  # 앞의 결과는 이제 쓸 수 없다
+        self.phase = Phase.CLICK
         self._deadline = now + self.timeouts.click
         return True
 
     def move_point(self, no: int, x: float, y: float, now: float) -> bool:
-        """결과가 나온 뒤 점을 끌어서 고친다. 사람이 고른 위치이므로 흰 점에 다시 붙이지 않는다. 결과를 새로 보낸다."""
+        """찍은 점을 끌어서 고친다. 사람이 고른 위치이므로 흰 점에 다시 붙이지 않는다.
+
+        네 점을 다 찍은 뒤면 다시 계산해서 결과를 새로 보낸다. 아직 찍는 중이면 위치만 바꾼다.
+        """
         self.tick(now)
-        if self.phase not in (Phase.CONFIRM, Phase.CHOICE) or len(self.points) != len(self.markers):
+        if not self.can_edit:
             return False
         if no not in self.points or not self._inside_picture(x, y):
             return False
         self.points[no] = (float(x), float(y))
         self.spots.pop(no, None)
-        self._finish(now)
+        self.placed[no] = DRAGGED
+        if self.phase == Phase.CLICK:
+            self._deadline = now + self.timeouts.click
+        else:
+            self._finish(now)
         return True
 
     def _inside_picture(self, x: float, y: float) -> bool:

@@ -81,7 +81,7 @@ class MarkerWindowTests(MarkerEngineCase):
         self.step()
         self.assertIn("점을 모두 찾았습니다", self.guide())
         self.assertTrue(self.has_color(OUTLINE_COLOR_BGR))
-        self.assertEqual(self.enabled(), ["SAVE", "RETRY", "CANCEL"])
+        self.assertEqual(self.enabled(), ["SAVE", "RETRY", "MANUAL", "CANCEL"])
         self.wait(5)
         self.window._on_camera_clicked(900, 500)  # 화면을 눌러도 아무 일도 없다
         self.assertUntouched()
@@ -107,16 +107,8 @@ class MarkerWindowTests(MarkerEngineCase):
         qt_app.processEvents()
         label = self.panel.info_label
         self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))  # 글이 잘리지 않는다
-        self.assertEqual(self.enabled(), ["RETRY", "CANCEL"])
+        self.assertEqual(self.enabled(), ["RETRY", "MANUAL", "CANCEL"])
         self.assertUntouched()
-
-    def test_manual_is_blocked_with_reason(self):
-        self.fail_at(3)
-        self.assertFalse(self.panel.buttons["MANUAL"].isEnabled())
-        self.assertFalse(self.panel.manual_label.isHidden())
-        self.assertIn("아직 쓸 수 없습니다", self.panel.manual_label.text())
-        self.press("MANUAL")  # 막힌 버튼은 눌러도 그대로
-        self.assertEqual(self.engine.marker.session.phase, Phase.CHOICE)
 
     def test_retry(self):
         self.fail_at(3)
@@ -124,7 +116,7 @@ class MarkerWindowTests(MarkerEngineCase):
         self.assertIn("1번 점을 찾는 중", self.guide())
         self.play_game()
         self.step()
-        self.assertEqual(self.enabled(), ["SAVE", "RETRY", "CANCEL"])
+        self.assertEqual(self.enabled(), ["SAVE", "RETRY", "MANUAL", "CANCEL"])
         self.assertUntouched()
 
     def test_cancel(self):

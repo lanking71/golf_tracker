@@ -8,6 +8,7 @@
 
 먼저 run_sim.bat으로 시뮬레이터를 켠 뒤 다른 창에서 실행한다.
     python tools/fake_marker_game.py                 정상 (결과를 보고 저장할지 물어본다)
+    python tools/fake_marker_game.py --manual        수동 (엔진 화면에서 점 4개를 클릭한다)
     python tools/fake_marker_game.py --skip 3        3번 점이 안 켜짐
     python tools/fake_marker_game.py --no-answer 4   4번째 SHOW부터 답하지 않음
     python tools/fake_marker_game.py --disconnect 4  4번째 SHOW를 받고 연결을 끊음
@@ -25,6 +26,11 @@ import socket
 import sys
 import time
 
+try:
+    import msvcrt  # 윈도우: 키를 눌렀는지 기다리지 않고 알아본다
+except ImportError:
+    msvcrt = None
+
 # 점을 매트 끝에서 안쪽으로 옮기는 거리 (끝에 두면 점이 바닥으로 넘어간다).
 # 가로가 더 긴 이유: 현장은 매트 오른쪽 끝에 흰 홀컵이 있어서, 150이면 점이 컵과 겹쳐 찾을 수 없다
 INSET_X_MM = 400
@@ -39,6 +45,11 @@ FAIL_TEXT = {
     "mirrored": "좌우 또는 상하가 뒤집혔습니다",
     "bad_corners": "계산한 매트가 올바른 사각형이 아닙니다",
     "corners_out_of_frame": "계산한 매트 끝이 카메라 화면 밖입니다",
+}
+
+
+START_FAIL_TEXT = {
+    "no_ui": "수동은 엔진 화면이 있어야 합니다 (화면이 있는 엔진으로 다시 켜세요)",
 }
 
 
@@ -64,6 +75,11 @@ def supports_markers(version) -> bool:
     except ValueError:
         return False
     return major == 2 and minor >= 8
+
+
+def read_key() -> str | None:
+    """눌린 키 하나. 안 눌렸으면 기다리지 않고 None."""
+    return msvcrt.getwch().lower() if msvcrt is not None and msvcrt.kbhit() else None
 
 
 class Connection:
@@ -117,12 +133,15 @@ class Connection:
 
 class FakeMarkerGame:
     def __init__(self, host: str = "127.0.0.1", port: int = 9000, choice: str | None = None, skip=(),
-                 no_answer: int | None = None, disconnect: int | None = None, wrong_mm: bool = False, out=print):
+                 no_answer: int | None = None, disconnect: int | None = None, wrong_mm: bool = False, out=print,
+                 mode: str = "auto", read_key=read_key):
         """choice: "save"/"cancel"이면 묻지 않는다. no_answer, disconnect: 몇 번째 SHOW에서 고장을 낼지."""
         self.address = (host, port)
         self.choice, self.skip = choice, list(skip)
         self.no_answer, self.disconnect, self.wrong_mm = no_answer, disconnect, wrong_mm
         self.out = out
+        self.mode, self.read_key = mode, read_key
+        self._keys: dict[str, str] = {}  # 지금 누를 수 있는 키 -> 보낼 명령 (비어 있으면 고를 때가 아님)
         self.link: Connection | None = None
         self.session = None
         self.result: dict | None = None  # 마지막 RESULT
@@ -174,10 +193,11 @@ class FakeMarkerGame:
             # 공이 놓여 있으면(ARMED) 시작할 수 없다. 진짜 게임은 "공을 치워 주세요"라고 안내한다
             self._clear_ball()
         reply = self.link.ask({
-            "cmd": "ALIGN", "type": "MARKERS", "mode": "auto", "diameter_mm": DIAMETER_MM, "markers": markers, "id": 1,
+            "cmd": "ALIGN", "type": "MARKERS", "mode": self.mode, "diameter_mm": DIAMETER_MM, "markers": markers, "id": 1,
         })
         if reply.get("result") != "OK":
-            raise GameError(f"엔진이 시작을 거절했습니다: {reply.get('reason')}")
+            reason = reply.get("reason")
+            raise GameError(f"엔진이 시작을 거절했습니다: {START_FAIL_TEXT.get(reason, reason)}")
         self.session = reply["session"]
         self.out(f"시작함 (session {self.session})")
 
@@ -194,7 +214,8 @@ class FakeMarkerGame:
         """END가 올 때까지 엔진의 MARKER 이벤트에 답한다."""
         searching, silent_since = True, time.monotonic()
         while self.end is None:
-            message = self.link.receive(0.5)
+            message = self.link.receive(0.1 if self._keys else 0.5)
+            self._check_key()
             if message is None or message.get("cmd") != "MARKER":
                 # 자동으로 찾는 중에 마커 소식이 없으면 게임이 스스로 취소한다 (STATUS 등은 소식으로 치지 않는다)
                 if searching and time.monotonic() - silent_since > SILENCE_S:
@@ -209,12 +230,15 @@ class FakeMarkerGame:
             silent_since = time.monotonic()
             event = message.get("event")
             if event == "SHOW":
-                searching = True
+                # 점을 모두 켜 달라고 하면 수동이다: 사람이 천천히 클릭하므로 10초 규칙을 쓰지 않는다.
+                # (엔진 화면에서 '수동'을 눌러 도중에 바뀔 수도 있어서, 시작한 mode가 아니라 on을 본다)
+                searching = len(message["on"]) <= 1
+                self._keys = {}
                 if not self._show(message):
                     return  # 일부러 연결을 끊음 (고장 흉내)
             elif event == "RESULT":
+                # 점은 끄지 않는다: 다음 SHOW나 END가 올 때까지 그대로 둔다 (수동에서 점을 끌어 고칠 때 보여야 한다)
                 searching = False
-                self._draw_points([])
                 self.result = message
                 self._print_result(message)
                 self._choose(message)
@@ -261,16 +285,27 @@ class FakeMarkerGame:
                 self.out(f"  {marker['no']}번 점: {marker['reason']}")
 
     def _choose(self, message: dict) -> None:
-        """저장·다시·취소. SAVE는 사람이 골랐을 때만 보낸다."""
+        """저장·다시·수동·취소. SAVE는 사람이 골랐을 때만 보낸다.
+
+        키를 기다리며 멈추지 않는다: 사람이 엔진 화면에서 '다시 하기'나 '수동'을 누르면 SHOW가 오므로 바로 답해야 한다.
+        """
         found = message["result"] == "OK"
         if self.choice is not None:
-            kind = "SAVE" if found and self.choice == "save" else "CANCEL"
-        else:
-            kinds = {"r": "RETRY", "c": "CANCEL", **({"s": "SAVE"} if found else {})}
-            kind = None
-            while kind is None:
-                question = "s=저장, r=다시, c=취소 > " if found else "r=다시, c=취소 > "
-                kind = kinds.get(input(question).strip().lower())
+            self._select("SAVE" if found and self.choice == "save" else "CANCEL")
+            return
+        while self.read_key() is not None:
+            pass  # 결과가 나오기 전에 누른 키는 버린다
+        self._keys = {**({"s": "SAVE"} if found else {}), "r": "RETRY", "m": "MANUAL", "c": "CANCEL"}
+        self.out(("s=저장, " if found else "") + "r=다시, m=수동, c=취소 키를 누르세요 (엔진 화면의 버튼을 눌러도 됩니다)")
+
+    def _check_key(self) -> None:
+        """고를 때이고 키가 눌렸으면 그 명령을 보낸다."""
+        kind = self._keys.get(self.read_key()) if self._keys else None
+        if kind is not None:
+            self._keys = {}
+            self._select(kind)
+
+    def _select(self, kind: str) -> None:
         self.out(f"선택: {kind}")
         self._send(kind)
 
@@ -284,8 +319,10 @@ def main() -> int:
     parser.add_argument("--no-answer", type=int, metavar="N", help="N번째 SHOW부터 답하지 않음")
     parser.add_argument("--disconnect", type=int, metavar="N", help="N번째 SHOW에서 연결을 끊음")
     parser.add_argument("--wrong-mm", action="store_true", help="180도 반대인 mm를 보냄")
+    parser.add_argument("--manual", action="store_true", help="수동으로 시작 (엔진 화면에서 점을 클릭)")
     args = parser.parse_args()
-    game = FakeMarkerGame(args.host, args.port, args.choice, args.skip, args.no_answer, args.disconnect, args.wrong_mm)
+    game = FakeMarkerGame(args.host, args.port, args.choice, args.skip, args.no_answer, args.disconnect, args.wrong_mm,
+                          mode="manual" if args.manual else "auto")
     try:
         return 0 if game.run() else 1
     except (GameError, OSError) as error:

@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from src.marker_session import AUTO, FRAMES_PER_STEP, MANUAL, MarkerSession, MarkerTimeouts, Phase
+from src.marker_session import AUTO, CLICKED, DRAGGED, FRAMES_PER_STEP, MANUAL, MarkerSession, MarkerTimeouts, Phase
 from tests.marker_scene import SITE, Scene, W, H
 
 SIZE = (960, 540)
@@ -279,6 +279,42 @@ class ManualOrderTests(SessionTestCase):
         self.assertTrue(self.session.undo_click(self.now))
         self.click_all()
         self.assertEqual(self.events[-1]["warnings"], [])
+
+    def test_undo_after_the_result(self):
+        """네 점을 다 찍은 뒤에도 마지막 점 하나를 되돌리고 다시 찍을 수 있다. 그동안은 저장할 수 없다."""
+        self.begin(MANUAL)
+        self.play()
+        self.click_all()
+        x, y = self.session.points[4]
+        self.assertTrue(self.session.undo_click(self.now))
+        self.assertEqual((self.session.phase, self.session.next_click), (Phase.CLICK, 4))
+        self.assertIsNone(self.session.corners)
+        self.assertEqual(self.receive(), [])
+        self.assertEqual(self.send("SAVE"), "bad_state")
+        self.assertIsNotNone(self.session.click(x + 2, y, self.now).spot)
+        self.assertEqual([m["result"] for m in self.receive()], ["OK"])
+        self.assertIsNone(self.send("SAVE"))
+
+    def test_dragging_before_all_points_are_clicked(self):
+        self.begin(MANUAL)
+        self.play()
+        self.session.click(300, 300, self.now)
+        self.assertEqual(self.session.placed, {1: CLICKED})
+        self.assertTrue(self.session.move_point(1, 320, 310, self.now))
+        self.assertEqual((self.session.points[1], self.session.placed), ((320.0, 310.0), {1: DRAGGED}))
+        self.assertFalse(self.session.move_point(2, 320, 310, self.now))  # 아직 안 찍은 점
+        self.assertEqual((self.session.phase, self.session.next_click), (Phase.CLICK, 2))
+        self.assertEqual(self.receive(), [])
+        self.assertTrue(self.session.undo_click(self.now))
+        self.assertEqual(self.session.placed, {})
+
+    def test_points_found_automatically_cannot_be_edited(self):
+        self.begin()
+        self.play()
+        self.assertFalse(self.session.can_edit)
+        self.assertFalse(self.session.undo_click(self.now))
+        self.assertFalse(self.session.move_point(1, *self.session.points[1], self.now))
+        self.assertIsNone(self.send("SAVE"))
 
     def test_dragging_a_point_sends_a_new_result(self):
         self.begin(MANUAL)

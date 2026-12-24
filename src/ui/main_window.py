@@ -80,6 +80,7 @@ TRACKING 중 매 프레임 Tracker.update_detection()을 호출해 정지·이�
 """
 
 import logging
+import math
 import time
 
 import cv2
@@ -205,6 +206,8 @@ AUTO_CALIBRATION_FAILED_MESSAGE = "매트 자동 검출 실패 - 모서리 4점�
 # --- 23단계: 수동 4점 캘리브레이션 ---
 # 4점을 다 찍은 뒤, 화면에서 점과 이 거리(화면 픽셀) 안을 누르면 그 점을 잡아 드래그할 수 있다
 CORNER_DRAG_RADIUS_SCREEN_PX = 15
+# 마커 수동: 잡은 점을 이만큼(화면 픽셀) 이상 움직여야 끌기로 본다
+MARKER_DRAG_START_SCREEN_PX = 3
 # 돋보기: 화면에 보이는 영상을 몇 배로 확대할지, 돋보기 창 크기(px)
 # 37단계: 3배·180px -> 4배·240px (모서리 흰 점을 더 크게), 확대는 부드럽게(INTER_CUBIC) + 선명화·대비 보정
 MAGNIFIER_ZOOM = 4
@@ -636,6 +639,10 @@ class MainWindow(QMainWindow):
         self.marker_panel.hide()
         layout.addWidget(self.marker_panel, 100)  # 아래 빈자리(addStretch)보다 먼저 자리를 받게
         self._marker_shown = False
+        # 수동에서 점을 클릭할 화면이 있다고 엔진에 알린다 (화면 없이 실행한 엔진은 no_ui로 거절한다)
+        self.engine.marker.manual_allowed = True
+        # 수동에서 잡고 있는 점: {"no": 번호, "press": 누른 위치, "point": 지금 위치 또는 None(아직 안 움직임)}
+        self._marker_drag: dict | None = None
         self._marker_end_until = 0.0  # 이 시각(time.monotonic)까지 상태 배지에 끝난 결과를 보여 준다
 
         # 23단계: 캘리브레이션 중에만 보이는 버튼들 (상태 전환이 아니라 모서리 지정 보조 동작)
@@ -734,7 +741,8 @@ class MainWindow(QMainWindow):
           괜찮으면 원근 변환 행렬을 만들어 저장하고, 이상하면 저장하지 않고 이유를 남긴다.
         """
         if self.engine.marker.active:
-            return  # 마커 캘리브레이션 중에는 화면을 클릭해도 아무것도 바뀌지 않는다
+            self._marker_press(x, y)  # 마커 캘리브레이션 중: 수동이면 점 찍기, 아니면 아무 일도 없다
+            return
         if self._pick_mode:
             self._pick_color_at(x, y)
             return
@@ -760,6 +768,13 @@ class MainWindow(QMainWindow):
 
     def _on_camera_dragged(self, x: int, y: int) -> None:
         """점을 잡은 채 움직이는 중: 화면에만 새 위치를 보여준다 (놓을 때 저장)."""
+        if self._marker_drag is not None:
+            # 손이 떨려 조금 움직인 것은 끌기로 보지 않는다 (흰 점에 맞춰 둔 위치가 실수로 틀어지지 않게)
+            px, py = self._marker_drag["press"]
+            least = MARKER_DRAG_START_SCREEN_PX * (self.camera_label.display_scale() or 1.0)
+            if self._marker_drag["point"] is not None or math.hypot(x - px, y - py) >= least:
+                self._marker_drag["point"] = (x, y)
+            return
         if self._sim_aim is not None:
             mouse_mm = self._view_point_to_mm(x, y)
             if mouse_mm is not None:
@@ -779,6 +794,12 @@ class MainWindow(QMainWindow):
 
     def _on_camera_released(self, x: int, y: int) -> None:
         """잡은 점을 놓음: 엔진이 새 위치를 검사하고, 괜찮으면 행렬을 다시 계산해 저장한다."""
+        if self._marker_drag is not None:
+            drag, self._marker_drag = self._marker_drag, None
+            if drag["point"] is not None:
+                self.engine.marker.move(drag["no"], x, y)  # 저장은 하지 않는다 ('저장' 버튼을 눌러야 저장)
+                self._update_calibration_guide()
+            return
         if self._sim_aim is not None:
             self._sim_release(x, y)
             return
@@ -801,6 +822,13 @@ class MainWindow(QMainWindow):
 
     def _on_camera_right_clicked(self) -> None:
         """오른쪽 클릭: 마지막으로 찍은 점을 취소한다 (색 추출 모드에서는 색 추출 취소)."""
+        if self.engine.marker.active:
+            if self._marker_drag is not None:
+                self._marker_drag = None  # 끄는 중이면 끌기만 그만둔다 (점은 원래 자리에)
+            else:
+                self.engine.marker.undo()
+            self._update_calibration_guide()
+            return
         if self._sim_aim is not None:
             self._sim_aim = None  # 28단계: 끌던 공 놓기 취소 (치지 않음)
             self.camera_label.free_drag = False
@@ -817,6 +845,25 @@ class MainWindow(QMainWindow):
         self._drag_point = None
         if self.engine.undo_last_corner():
             self._after_calibration_edit()
+
+    def _marker_press(self, x: int, y: int) -> None:
+        """마커 수동: 찍어 둔 점 근처를 누르면 그 점을 잡고, 아니면 다음 번호의 점을 찍는다."""
+        marker = self.engine.marker
+        session = marker.session
+        if not session.can_edit:
+            return
+        if session.points:
+            reach = CORNER_DRAG_RADIUS_SCREEN_PX * (self.camera_label.display_scale() or 1.0)
+            no, distance = min(
+                ((no, math.hypot(px - x, py - y)) for no, (px, py) in session.points.items()), key=lambda item: item[1]
+            )
+            if distance <= reach:
+                self._marker_drag = {"no": no, "press": (x, y), "point": None}
+                return
+        clicked = marker.click(x, y)
+        self._update_calibration_guide()
+        if clicked is not None and not clicked[1]:
+            self._show_temporary_status(f"{clicked[0]}번 점 - 흰 점을 못 찾아 클릭한 위치를 썼습니다")
 
     def _on_camera_hovered(self, x: int, y: int) -> None:
         self._hover_point = (x, y)
@@ -1231,6 +1278,7 @@ class MainWindow(QMainWindow):
                     self._cancel_color_pick()
                 self._drag_index = self._drag_point = None
                 self.magnifier.hide()
+            self._marker_drag = None
             # 숨길 것을 먼저 숨긴다 (둘 다 보이는 순간이 있으면 자리가 모자라 창이 커진다)
             if not marker.active:
                 self.marker_panel.hide()
@@ -1348,7 +1396,7 @@ class MainWindow(QMainWindow):
         scale = self.camera_label.display_scale()
         magnifier_on = self.tracker.shown_state == TrackerState.CALIBRATING or self._pick_mode
         if self.engine.marker.active:
-            magnifier_on = False  # 클릭할 것이 없다
+            magnifier_on = self.engine.marker.session.can_edit  # 자동에는 클릭할 것이 없다
         if not magnifier_on or point is None or frame is None or not scale:
             self.magnifier.hide()
             return
@@ -1853,7 +1901,8 @@ class MainWindow(QMainWindow):
         """
         wants = self.tracker.shown_state == TrackerState.CALIBRATING or self._edit_mode is not None
         if self.engine.marker.active:
-            wants = False  # 켜고 끄는 점이 평균에 섞여 흐려진다. 지금 비치는 그대로 보여 준다
+            # 자동은 켜고 끄는 점이 평균에 섞여 흐려지므로 그대로 보여 준다. 수동은 점이 계속 켜져 있어 평균이 더 또렷하다
+            wants = self.engine.marker.session.can_edit
         if not wants:
             self._clean_acc = None
             return frame
@@ -1880,7 +1929,9 @@ class MainWindow(QMainWindow):
 
         if self.engine.marker.active:
             # 마커 캘리브레이션 중: 지금까지의 테두리·시작 구역은 그리지 않고, 이번에 찾은 것만 보여준다 (헷갈리지 않게)
-            draw_markers(frame, self.engine.marker.session)
+            drag = self._marker_drag
+            preview = (drag["no"], drag["point"]) if drag is not None and drag["point"] is not None else None
+            draw_markers(frame, self.engine.marker.session, preview)
             return frame
 
         corners = list(self.calibration.corners)
@@ -2522,6 +2573,7 @@ class MainWindow(QMainWindow):
             self.settings_dialog.close()
         if self.records_dialog is not None:
             self.records_dialog.close()
+        self.engine.marker.manual_allowed = False  # 클릭할 화면이 없어졌다
         super().closeEvent(event)
 
 

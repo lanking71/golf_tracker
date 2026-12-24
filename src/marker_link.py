@@ -42,7 +42,7 @@ class MarkerLink:
         self.session: MarkerSession | None = None
         self._owner = None  # 시작한 앱의 소켓. 다른 앱의 명령은 받지 않는다
         self._last_id = 0
-        # 수동 클릭을 받을 엔진 화면이 있는지. 화면을 만드는 단계(8단계)에서 화면이 True로 바꾼다
+        # 수동 클릭을 받을 엔진 화면이 있는지. 메인 창이 열릴 때 True로 바꾼다 (화면 없는 엔진은 False -> no_ui)
         self.manual_allowed = False
         # 홀컵과 겹치거나 가까운 점들 (진행 중일 때만. 화면이 보여 준다)
         self.hole_warnings: list[HoleNear] = []
@@ -117,9 +117,7 @@ class MarkerLink:
             return "no_session"
         if client is not self._owner:
             return "not_owner"
-        if not self._same_processing():
-            # 렌즈 설정 등을 바꾼 직후, 다음 사진이 오기 전에 저장을 누른 경우도 막는다
-            self.session.cancel(time.time(), by="engine", reason=PROCESSING_CHANGED)
+        self._stop_if_processing_changed(time.time())
         return self.session.command(message, time.time() if now is None else now)
 
     def press(self, kind: str, now: float | None = None) -> str | None:
@@ -131,8 +129,7 @@ class MarkerLink:
             return "no_session"
         now = time.time() if now is None else now
         session = self.session
-        if not self._same_processing():
-            session.cancel(now, by="engine", reason=PROCESSING_CHANGED)
+        self._stop_if_processing_changed(now)
         logger.info("마커: 엔진 화면에서 %s 버튼을 누름", kind)
         try:
             if kind == "SAVE":
@@ -142,6 +139,49 @@ class MarkerLink:
             return {"RETRY": session.retry, "MANUAL": session.manual}[kind](now)
         finally:
             self.flush()
+
+    def _stop_if_processing_changed(self, now: float) -> None:
+        """렌즈 설정 등을 바꾼 직후, 다음 사진이 오기 전에 버튼·클릭이 온 경우도 막는다."""
+        if not self._same_processing():
+            self.session.cancel(now, by="engine", reason=PROCESSING_CHANGED)
+
+    # ------------------------------------------------------------------
+    # 수동: 엔진 화면에서 점 찍기 (좌표는 처리 프레임의 픽셀). 저장된 캘리브레이션은 바뀌지 않는다
+    # ------------------------------------------------------------------
+    def click(self, x: float, y: float):
+        """다음 번호의 점을 찍는다. 반환: (점 번호, 흰 점에 붙었는지) 또는 찍을 차례가 아니면 None."""
+        if not self.active:
+            return None
+        now, session = time.time(), self.session
+        self._stop_if_processing_changed(now)
+        no = session.next_click
+        result = session.click(x, y, now)
+        if result is not None:
+            logger.info("마커 수동: %d번 점 클릭 (%.0f, %.0f)px -> %s", no, x, y, (
+                f"흰 점에 붙임 ({result.spot.x:.1f}, {result.spot.y:.1f})" if result.spot is not None
+                else f"흰 점을 못 찾아({result.reason}) 클릭한 위치를 씀"
+            ))
+        self.flush()
+        return None if result is None else (no, result.spot is not None)
+
+    def undo(self) -> bool:
+        """마지막으로 찍은 점 하나를 되돌린다."""
+        return self._edit("마지막 점 되돌리기", lambda session, now: session.undo_click(now))
+
+    def move(self, no: int, x: float, y: float) -> bool:
+        """찍은 점을 (x, y)로 옮긴다."""
+        return self._edit(f"{no}번 점을 ({x:.0f}, {y:.0f})px로 옮김", lambda session, now: session.move_point(no, x, y, now))
+
+    def _edit(self, text: str, action) -> bool:
+        if not self.active:
+            return False
+        now = time.time()
+        self._stop_if_processing_changed(now)
+        done = action(self.session, now)
+        if done:
+            logger.info("마커 수동: %s", text)
+        self.flush()
+        return done
 
     # ------------------------------------------------------------------
     # 진행 (엔진이 부른다)
