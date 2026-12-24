@@ -7,12 +7,13 @@
 
 import json
 import unittest
+from collections import deque
 
 import src.config
 from src.auto_flow import ACTION_ARM, ACTION_DROP, ACTION_READY, AutoFlow
 from src.engine import VisionEngine
 from src.tracker import HOLE_REASON, STOP_REASON, TrackerState
-from tests.base import EngineTestCase
+from tests.base import RECENT_FRAMES, EngineTestCase
 from tests.fake_camera import MAT_CORNERS
 
 START = (300, 400)
@@ -134,7 +135,7 @@ class AutoEngineTestCase(EngineTestCase):
         self.engine.shutdown()
         self.engine = VisionEngine(camera=self.camera)
         self.engine.camera_retry_interval = 0
-        self.frames, self.finished = [], []
+        self.frames, self.finished = deque(maxlen=RECENT_FRAMES), []
         self.engine.frame_processed.connect(self.frames.append)
         self.engine.tracking_finished.connect(self.finished.append)
         self.sent = []
