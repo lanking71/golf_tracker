@@ -11,10 +11,10 @@ from tests.base import EngineTestCase
 from tests.fake_camera import FakeCamera
 from tests.site_scene import SITE_SETTINGS
 
-# 게임이 보내는 점 4개 (매트 끝에서 150mm 안쪽, 180도 켬일 때의 번호)
+# 게임이 보내는 점 4개 (매트 끝에서 가로 400mm, 세로 150mm 안쪽, 180도 켬일 때의 번호)
 MARKERS = [
-    {"no": 1, "x_mm": 4270, "y_mm": 1770}, {"no": 2, "x_mm": 150, "y_mm": 1770},
-    {"no": 3, "x_mm": 150, "y_mm": 150}, {"no": 4, "x_mm": 4270, "y_mm": 150},
+    {"no": 1, "x_mm": 4020, "y_mm": 1770}, {"no": 2, "x_mm": 400, "y_mm": 1770},
+    {"no": 3, "x_mm": 400, "y_mm": 150}, {"no": 4, "x_mm": 4020, "y_mm": 150},
 ]
 TRUTH = marker_scene.SITE  # 진짜 매트 끝점 (px)
 # 전에 저장돼 있던 캘리브레이션. 진짜와 몇 px 다르게 해서 바뀌었는지 알아볼 수 있게 한다

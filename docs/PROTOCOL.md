@@ -553,8 +553,8 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 #### ① 시작 (게임 → 엔진)
 ```json
 {"cmd":"ALIGN","type":"MARKERS","mode":"auto","diameter_mm":80,"id":31,
- "markers":[{"no":1,"x_mm":4270,"y_mm":1770},{"no":2,"x_mm":150,"y_mm":1770},
-            {"no":3,"x_mm":150,"y_mm":150},{"no":4,"x_mm":4270,"y_mm":150}]}
+ "markers":[{"no":1,"x_mm":4020,"y_mm":1770},{"no":2,"x_mm":400,"y_mm":1770},
+            {"no":3,"x_mm":400,"y_mm":150},{"no":4,"x_mm":4020,"y_mm":150}]}
 ```
 | 필드 | 뜻 |
 |---|---|
@@ -562,9 +562,9 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | `diameter_mm` | 점의 지름. 생략하면 80 |
 | `markers` | 점 4개의 번호(`no` 1~4)와 **점 중심의 매트 mm 좌표**(6-2절 좌표계) |
 
-- 점은 매트 끝에서 **150mm 안쪽**에 두세요. 끝에 두면 점이 바닥으로 넘어가 위치가 최대 약 24mm 틀어집니다. mm에는 안쪽으로 옮긴 값을 이미 적용해서 보냅니다.
+- 점은 매트 끝에서 **가로 400mm, 세로 150mm 안쪽**에 두세요. 세로로 150mm를 옮기는 것은 점이 바닥으로 넘어가지 않게, 가로로 400mm를 옮기는 것은 매트 오른쪽 끝의 흰 홀컵을 피하려는 것입니다. 끝에 두면 점이 바닥으로 넘어가 위치가 최대 약 24mm 틀어집니다. mm에는 안쪽으로 옮긴 값을 이미 적용해서 보냅니다.
 - 위 예시는 게임의 "매트 180도 돌리기"가 켜져 있을 때의 값입니다. **번호와 mm의 짝을 외워 쓰지 말고, 각 번호의 점이 실제로 비치는 자리의 mm를 보내세요.** 짝이 180도 반대면 `rotated_180`으로 실패합니다.
-- 점을 **흰 홀컵 위에 겹치게 두지 마세요.** 이미 하얀 곳은 점을 비춰도 밝아지지 않아서 `marker_not_found`가 됩니다.
+- 점을 **흰 홀컵과 겹치게 두지 마세요.** 이미 하얀 곳은 점을 비춰도 밝아지지 않아서 `marker_not_found`가 됩니다. 지름 80mm 점은 컵(지름 108mm) 중심에서 94mm보다 가까우면 겹칩니다. 여유를 두어 150mm 이상 떨어뜨리세요 (컵 위치는 `HELLO.holes`). 겹치거나 가까우면 엔진이 몇 번 점과 몇 번 컵인지 엔진 로그에 경고를 남기지만, 시작을 거절하지는 않습니다.
 - 매트 크기는 바꿀 수 없습니다. `HELLO.mat_w_mm`/`mat_h_mm`에 맞춰 계산하세요.
 
 응답. `OK`는 "시작했다"는 뜻이고, 캘리브레이션이 끝났다는 뜻이 아닙니다. `session`을 기억했다가 모든 `MARKER` 명령에 붙입니다.
@@ -787,16 +787,16 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 **RESULT: 찾은 결과.** 성공이어도 아직 저장하지 않았고, `timeout_ms` 동안 확인을 기다립니다.
 ```json
 {"cmd":"MARKER","event":"RESULT","session":7,"result":"OK","mode":"auto",
- "markers":[{"no":1,"result":"OK","x_px":1790.1,"y_px":863.3},{"no":2,"result":"OK","x_px":211.8,"y_px":882.8},
-            {"no":3,"result":"OK","x_px":235.8,"y_px":267.8},{"no":4,"result":"OK","x_px":1777.1,"y_px":248.2}],
+ "markers":[{"no":1,"result":"OK","x_px":1694.3,"y_px":864.5},{"no":2,"result":"OK","x_px":307.5,"y_px":881.7},
+            {"no":3,"result":"OK","x_px":329.3,"y_px":266.6},{"no":4,"result":"OK","x_px":1683.5,"y_px":249.4}],
  "corners":[[182.0,213.0],[1832.0,192.0],[1849.0,921.0],[152.0,942.0]],
  "warnings":[],"timeout_ms":120000}
 ```
 실패하면 `reason`이 있고 `corners`가 없습니다.
 ```json
 {"cmd":"MARKER","event":"RESULT","session":7,"result":"NG","mode":"auto","reason":"marker_not_found",
- "markers":[{"no":1,"result":"OK","x_px":1790.1,"y_px":863.3},{"no":2,"result":"OK","x_px":211.8,"y_px":882.8},
-            {"no":3,"result":"NG","reason":"not_found"},{"no":4,"result":"OK","x_px":1777.1,"y_px":248.2}],
+ "markers":[{"no":1,"result":"OK","x_px":1694.3,"y_px":864.5},{"no":2,"result":"OK","x_px":307.5,"y_px":881.7},
+            {"no":3,"result":"NG","reason":"not_found"},{"no":4,"result":"OK","x_px":1683.5,"y_px":249.4}],
  "warnings":[],"timeout_ms":60000}
 ```
 | 실패 `reason` | 뜻 |
@@ -1112,6 +1112,7 @@ Future<void> main() async {
 | `명령 거절: ALIGN -> NG (bad_corners)` | 앱이 보낸 명령이 거절됨 (13절) |
 | `자동 흐름: 앱의 ALIGN이 끝나 바로 준비 상태(READY)로 갑니다` | 2.7: 앱의 ALIGN 뒤 자동 흐름 계속 |
 | `마커 캘리브레이션 시작 (자동, 세션 7)` / `마커 캘리브레이션 끝 (세션 7): ...` | 2.8: 시작과 끝난 이유. 그 사이에 켜 달라고 한 점, 찾은 점의 자세한 값이 남음. 앱이 끊겨서 끝났으면 `client_disconnected` |
+| `마커: 1번 점이 9번 홀컵과 겹칩니다 (중심 거리 39mm) ...` | 2.8: 게임이 보낸 점이 등록된 홀컵과 겹치거나 가까움. 점 위치를 옮겨야 함 |
 | `배치 바뀜 -> 앱에 LAYOUT 알림 (...)` | 2.7: 홀컵·시작 구역·캘리브레이션이 바뀌어 앱에 알림 |
 | `알 수 없는 명령: 'FOO'` / `JSON이 아닌 입력을 받음` | 앱이 형식이 틀린 메시지를 보냄 |
 | `상태 요약 - ... 접속 1대, 상태 READY ...` | 10초마다. 접속 수와 상태 |

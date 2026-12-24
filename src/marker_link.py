@@ -22,12 +22,13 @@ import math
 import time
 
 import src.config
-from src.marker_calibration import check_markers
+from src.marker_calibration import HoleNear, check_markers, markers_near_holes
 from src.marker_session import AUTO, MANUAL, MarkerSession, MarkerTimeouts
 
 logger = logging.getLogger("engine")
 
 PROCESSING_CHANGED = "processing_changed"  # 도중에 회전·렌즈·해상도·매트 설정이 바뀜
+DEFAULT_CUP_RADIUS_MM = 54.0  # 규격 홀컵 지름 108mm의 절반 (설정 hole.cup_radius_mm이 없을 때)
 CLIENT_DISCONNECTED = "client_disconnected"  # 시작한 앱의 연결이 끊김
 
 
@@ -43,6 +44,8 @@ class MarkerLink:
         self._last_id = 0
         # 수동 클릭을 받을 엔진 화면이 있는지. 화면을 만드는 단계(8단계)에서 화면이 True로 바꾼다
         self.manual_allowed = False
+        # 홀컵과 겹치거나 가까운 점들 (진행 중일 때만. 화면이 보여 준다)
+        self.hole_warnings: list[HoleNear] = []
 
     @property
     def active(self) -> bool:
@@ -88,8 +91,20 @@ class MarkerLink:
         )
         self.session.start(time.time() if now is None else now)
         logger.info("마커 캘리브레이션 시작 (%s, 세션 %d)", "자동" if mode == AUTO else "수동", self._last_id)
+        self._check_holes(markers, diameter_mm)
         engine.changed.emit()
         return self._last_id
+
+    def _check_holes(self, markers, diameter_mm: float) -> None:
+        """점이 등록된 홀컵과 겹치거나 가까우면 로그에 남긴다. 시작을 막지는 않는다."""
+        cup_radius = float(self._engine.hole_settings.get("cup_radius_mm", DEFAULT_CUP_RADIUS_MM))
+        self.hole_warnings = markers_near_holes(markers, self._engine.hole_list(), diameter_mm, cup_radius)
+        for near in self.hole_warnings:
+            logger.warning(
+                "마커: %d번 점이 %d번 홀컵과 %s (중심 거리 %.0fmm)%s", near.no, near.hole,
+                "겹칩니다" if near.overlap else "가깝습니다", near.distance_mm,
+                " - 점을 못 찾거나 위치가 틀어질 수 있습니다" if near.overlap else "",
+            )
 
     def command(self, message: dict, client=None, now: float | None = None) -> str | None:
         """앱의 MARKER 명령을 처리한다. 반환: None = 됨, 글자 = 거절 이유.
@@ -178,6 +193,7 @@ class MarkerLink:
     def _finish(self, session: MarkerSession) -> None:
         engine = self._engine
         self.session, self._owner = None, None
+        self.hole_warnings = []
         # 전에 캘리브레이션이 있던 자동 흐름이면 READY로 가서 바로 공을 기다린다. 아니면 시작 전 상태로
         engine.tracker.unlock_after_markers(saved=session.saved, ready=engine._auto_active())
         engine.search.reset()

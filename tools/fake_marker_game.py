@@ -25,7 +25,10 @@ import socket
 import sys
 import time
 
-INSET_MM = 150  # 점을 매트 끝에서 안쪽으로 옮기는 거리 (끝에 두면 점이 바닥으로 넘어간다)
+# 점을 매트 끝에서 안쪽으로 옮기는 거리 (끝에 두면 점이 바닥으로 넘어간다).
+# 가로가 더 긴 이유: 현장은 매트 오른쪽 끝에 흰 홀컵이 있어서, 150이면 점이 컵과 겹쳐 찾을 수 없다
+INSET_X_MM = 400
+INSET_Y_MM = 150
 DIAMETER_MM = 80
 SILENCE_S = 10.0  # 자동으로 찾는 중 엔진에서 이만큼 소식이 없으면 게임이 취소한다 (10-14절)
 DRAW_S = 0.05  # 그림이 화면에 나타날 때까지 걸리는 시간 흉내
@@ -43,14 +46,14 @@ class GameError(Exception):
     """시작하지 못했거나 연결에 문제가 생김."""
 
 
-def marker_points(mat_w: float, mat_h: float, inset: float = INSET_MM) -> list[dict]:
+def marker_points(mat_w: float, mat_h: float, inset_x: float = INSET_X_MM, inset_y: float = INSET_Y_MM) -> list[dict]:
     """점 4개의 번호와 중심 mm.
 
     게임의 '매트 180도 돌리기'가 켜져 있을 때의 번호다. 진짜 게임은 이 표를 외워 쓰지 말고,
     각 번호의 점이 실제로 비치는 자리의 mm를 보내야 한다.
     """
-    right, bottom = mat_w - inset, mat_h - inset
-    spots = [(right, bottom), (inset, bottom), (inset, inset), (right, inset)]
+    right, bottom = mat_w - inset_x, mat_h - inset_y
+    spots = [(right, bottom), (inset_x, bottom), (inset_x, inset_y), (right, inset_y)]
     return [{"no": no, "x_mm": x, "y_mm": y} for no, (x, y) in enumerate(spots, start=1)]
 
 

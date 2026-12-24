@@ -19,10 +19,9 @@ from tests.base import qt_app
 from tests.test_simulator import SITE_SETTINGS, SimEngineTestCase
 from tools.fake_marker_game import FakeMarkerGame, GameError, marker_points, supports_markers
 
-PORT = 19378
-
 
 class FakeGameTests(SimEngineTestCase):
+    port = 19378
     auto_replace = True  # 실제 run_sim.bat처럼 공이 놓여 있는 채로 시작한다
 
     def setUp(self):
@@ -31,13 +30,13 @@ class FakeGameTests(SimEngineTestCase):
         with mock.patch.dict(SITE_SETTINGS["calibration"], size):
             super().setUp()
         settings = src.config.load_settings()
-        settings["protocol"] = {**settings["protocol"], "enabled": True, "port": PORT}
+        settings["protocol"] = {**settings["protocol"], "enabled": True, "port": self.port}
         # 기다리는 시간만 줄인다 (시험이 오래 걸리지 않게)
         settings["marker"] = {"timeouts_s": {"show": 1.0, "settle": 0.1}}
         src.config.save_settings(settings)
         handler, server = self.engine.protocol_handler, self.engine.protocol_server
         handler._send, handler._send_to = server.send, server.send_to
-        self.assertTrue(server.apply_settings(True, PORT))
+        self.assertTrue(server.apply_settings(True, self.port))
         self.sim.camera.pace = True
         # 전에 맞춰 둔 값이 진짜와 조금 다른 것으로 한다 (바뀌었는지 알아볼 수 있게)
         self.truth = [tuple(c) for c in self.sim.layout.corners]
@@ -53,7 +52,7 @@ class FakeGameTests(SimEngineTestCase):
 
     def play(self, seconds=40, **options):
         """가짜 게임을 다른 스레드에서 돌리고, 그동안 엔진을 진짜 시계로 움직인다."""
-        game = FakeMarkerGame(port=PORT, out=lambda _text: None, **options)
+        game = FakeMarkerGame(port=self.port, out=lambda _text: None, **options)
         errors = []
 
         def run():
@@ -167,7 +166,7 @@ class GameRuleTests(unittest.TestCase):
 
     def test_points(self):
         self.assertEqual([(m["no"], m["x_mm"], m["y_mm"]) for m in marker_points(4420, 1920)],
-                         [(1, 4270, 1770), (2, 150, 1770), (3, 150, 150), (4, 4270, 150)])
+                         [(1, 4020, 1770), (2, 400, 1770), (3, 400, 150), (4, 4020, 150)])
 
 
 if __name__ == "__main__":

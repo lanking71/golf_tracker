@@ -32,6 +32,9 @@ MIRRORED = "mirrored"  # 좌우 또는 상하가 뒤집힘
 BAD_CORNERS = "bad_corners"  # 계산한 매트가 올바른 사각형이 아님
 CORNERS_OUT_OF_FRAME = "corners_out_of_frame"  # 계산한 매트 끝이 화면 밖
 # 경고 코드 (저장은 할 수 있다)
+# 점과 홀컵이 겹치지는 않아도 이만큼(mm)보다 가까우면 알린다 (프로젝터 맞춤이나 컵 위치가 조금 틀어질 수 있어서)
+HOLE_NEAR_MARGIN_MM = 50.0
+
 ASPECT_MISMATCH = "aspect_mismatch"  # 매트 크기와 화면에 보이는 모양의 비율이 크게 다름
 DOT_NOT_ROUND = "dot_not_round"  # 둥글지 않은 점이 있음 (일부가 잘렸을 수 있음)
 DOT_SIZE_MISMATCH = "dot_size_mismatch"  # 점 크기를 mm로 바꿔 보니 게임이 알려 준 지름과 다름
@@ -88,6 +91,35 @@ def check_markers(markers, mat_width_mm: float, mat_height_mm: float) -> str | N
     if _smallest_triangle(points) < MIN_TRIANGLE_AREA_RATIO * mat_width_mm * mat_height_mm:
         return BAD_MARKERS
     return None
+
+
+@dataclass
+class HoleNear:
+    """홀컵과 겹치거나 가까운 점 하나."""
+
+    no: int  # 점 번호
+    hole: int  # 홀컵 번호 (엔진 화면의 H번호, RESULT.hole과 같다)
+    distance_mm: float  # 점 중심과 컵 중심 사이
+    overlap: bool  # True = 겹침, False = 겹치지는 않지만 가까움
+
+
+def markers_near_holes(markers, holes, diameter_mm: float, cup_radius_mm: float) -> list[HoleNear]:
+    """홀컵과 겹치거나 가까운 점을 찾는다. 경고용이다 (시작을 막지 않는다).
+
+    holes: [{"id": 4, "x_mm": 4298.0, "y_mm": 105.5}, ...] (mm를 모르는 컵은 건너뛴다)
+    흰 컵은 이미 하얘서 점을 비춰도 밝아지지 않는다. 가짜 사진으로 재 보면, 두 원이 겹치는 거리
+    (점 반지름 + 컵 반지름)보다 가까우면 점을 못 찾거나 위치가 틀어지고, 그보다 멀면 정상이다.
+    """
+    touching = diameter_mm / 2 + cup_radius_mm
+    found = []
+    for marker in sorted(markers, key=lambda m: m["no"]):
+        for hole in holes:
+            if hole.get("x_mm") is None or hole.get("y_mm") is None:
+                continue
+            distance = math.hypot(marker["x_mm"] - hole["x_mm"], marker["y_mm"] - hole["y_mm"])
+            if distance < touching + HOLE_NEAR_MARGIN_MM:
+                found.append(HoleNear(marker["no"], hole["id"], distance, distance < touching))
+    return found
 
 
 def _project_corners(points_mm, points_px, mat_width_mm, mat_height_mm):
