@@ -25,7 +25,9 @@ UI 없이도 테스트할 수 있다. 상세 규격은 docs/PROTOCOL.md 참고.
     LAYOUT      매트 크기·시작 구역·홀컵 좌표·캘리브레이션 좌표를 지금 값으로 받기 (2.7)
     SIM_PUTT    (시뮬레이터 모드에서만, 2.6) 가상 퍼팅. speed+angle 또는 outcome(HOLE_IN/STOP/LOST/CANCEL)
     SIM_PLACE   (시뮬레이터 모드에서만, 2.6) 가상 공을 시작 구역에 놓기
-    SIM_REMOVE  (시뮬레이터 모드에서만, 2.6) 가상 공을 치우기 (진짜 모드에서는 셋 다 NG not_sim)
+    SIM_REMOVE  (시뮬레이터 모드에서만, 2.6) 가상 공을 치우기
+    SIM_MARKERS (시뮬레이터 모드에서만, 2.8) 마커 캘리브레이션의 고장 흉내. 선택: skip, rotated
+                (SIM_*는 진짜 모드에서 모두 NG not_sim)
 
 엔진 -> 컨트롤 (먼저 보내는 것, 접속한 모든 앱에 전송):
     HELLO       접속 직후 1회 (그 앱에만): 프로토콜 버전과 현재 상태
@@ -184,6 +186,7 @@ class ProtocolHandler:
                 "SIM_PUTT": self._cmd_sim_putt,
                 "SIM_PLACE": self._cmd_sim_place,
                 "SIM_REMOVE": self._cmd_sim_remove,
+                "SIM_MARKERS": self._cmd_sim_markers,
             }
             handler = handlers.get(cmd) if isinstance(cmd, str) else None
 
@@ -404,6 +407,22 @@ class ProtocolHandler:
             return self._ng("SIM_REMOVE", str(error))
         self._respond({"cmd": "SIM_REMOVE", "result": "OK"})
         self._engine.changed.emit()
+
+    def _cmd_sim_markers(self, message: dict) -> None:
+        """마커 캘리브레이션의 고장을 흉내 낸다 (2.8). skip=[3]: 3번 점이 안 켜짐, rotated=true: 180도 반대에 비침.
+
+        한 번의 마커 캘리브레이션이 끝나면 저절로 풀린다. 둘 다 빼고 보내면 바로 정상으로 돌아간다.
+        """
+        sim = self._simulator
+        if sim is None:
+            return self._ng("SIM_MARKERS", "not_sim")
+        skip, rotated = message.get("skip", []), message.get("rotated", False)
+        if not isinstance(skip, list) or not isinstance(rotated, bool):
+            return self._ng("SIM_MARKERS", "bad_value")
+        if not all(_is_number(no) and no in (1, 2, 3, 4) for no in skip):
+            return self._ng("SIM_MARKERS", "bad_value")
+        sim.set_dot_faults(skip, rotated)
+        self._respond({"cmd": "SIM_MARKERS", "result": "OK", "skip": sorted(skip), "rotated": rotated})
 
     def _cmd_auto(self, message: dict) -> None:
         """자동 흐름 켜기/끄기 (2.5). enabled가 없으면 지금 값만 알려 준다. 현장 파일에 저장된다."""

@@ -369,6 +369,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | `ALIGN` `type:"MARKERS"` | 흰 점(마커) 캘리브레이션 시작 (2.8, 10-14) | `ALIGN` |
 | `MARKER` | 마커 캘리브레이션 진행: 켰다·저장·취소·다시·수동 (2.8, 10-14) | `MARKER` |
 | `SIM_PUTT` / `SIM_PLACE` / `SIM_REMOVE` | 가상 퍼팅 (시뮬레이터 모드만) | 같은 이름 |
+| `SIM_MARKERS` | 마커 캘리브레이션 고장 흉내 (시뮬레이터 모드만, 2.8) | `SIM_MARKERS` |
 
 ### 10-1. ALIGN: 매트 캘리브레이션
 **지금 현장에서는 이것만 쓰세요:**
@@ -563,6 +564,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 
 - 점은 매트 끝에서 **150mm 안쪽**에 두세요. 끝에 두면 점이 바닥으로 넘어가 위치가 최대 약 24mm 틀어집니다. mm에는 안쪽으로 옮긴 값을 이미 적용해서 보냅니다.
 - 위 예시는 게임의 "매트 180도 돌리기"가 켜져 있을 때의 값입니다. **번호와 mm의 짝을 외워 쓰지 말고, 각 번호의 점이 실제로 비치는 자리의 mm를 보내세요.** 짝이 180도 반대면 `rotated_180`으로 실패합니다.
+- 점을 **흰 홀컵 위에 겹치게 두지 마세요.** 이미 하얀 곳은 점을 비춰도 밝아지지 않아서 `marker_not_found`가 됩니다.
 - 매트 크기는 바꿀 수 없습니다. `HELLO.mat_w_mm`/`mat_h_mm`에 맞춰 계산하세요.
 
 응답. `OK`는 "시작했다"는 뜻이고, 캘리브레이션이 끝났다는 뜻이 아닙니다. `session`을 기억했다가 모든 `MARKER` 명령에 붙입니다.
@@ -853,6 +855,18 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 ```
 - 공 놓기(시작 구역 또는 `SET_ADDR` 위치) / 공 치우기. 굴러가는 중이면 `busy`.
 
+### 마커 캘리브레이션 시험 (2.8)
+시뮬레이터에서도 마커 캘리브레이션(10-14)을 처음부터 끝까지 할 수 있습니다. 게임이 `SHOWN`을 보내면, 켰다고 답한 점이 가상 매트의 그 자리에 비친 것으로 봅니다. **게임에 시뮬레이터용 코드를 따로 넣을 필요가 없습니다.**
+- 공이 놓여 있으면(`ARMED`) 현장과 똑같이 `bad_state`로 거절됩니다. `SIM_REMOVE`로 공을 치우고 시작하세요.
+- 고장을 흉내 내려면 시작하기 전에 `SIM_MARKERS`를 보냅니다. 마커 캘리브레이션이 한 번 끝나면 저절로 풀립니다.
+```json
+→ {"cmd":"SIM_MARKERS","skip":[3]}         3번 점이 안 켜짐
+→ {"cmd":"SIM_MARKERS","rotated":true}     점이 게임이 보낸 mm의 180도 반대 자리에 비침 (게임이 틀린 mm를 보낸 것과 같음)
+→ {"cmd":"SIM_MARKERS"}                    정상으로 되돌림
+← {"cmd":"SIM_MARKERS","result":"OK","skip":[3],"rotated":false}
+```
+- NG: `not_sim`, `bad_value`
+
 ---
 
 ## 13. 오류 응답과 NG 이유 전체 표
@@ -903,6 +917,17 @@ venv\Scripts\python.exe tools\test_client.py --script tools\scenario_putt.jsonl
 ```
 - 직접 입력 모드: JSON 한 줄을 치고 Enter. 예) `{"cmd":"PING"}`, `{"cmd":"STATUS"}`, `{"cmd":"ALIGN","use_saved":true}`
 - `<-` 는 엔진이 보낸 것, `->` 는 내가 보낸 것. 종료는 Ctrl+C.
+
+### 마커 캘리브레이션용 가짜 게임 (fake_marker_game.py, 2.8)
+게임 대신 10-14절의 대화를 처음부터 끝까지 합니다. **게임에 통신을 붙일 때 본보기로 쓰세요.** `run_sim.bat`을 켠 뒤 실행합니다.
+```
+venv\Scripts\python.exe tools\fake_marker_game.py                 정상 (결과를 보고 저장할지 물어봄)
+venv\Scripts\python.exe tools\fake_marker_game.py --skip 3        3번 점이 안 켜짐
+venv\Scripts\python.exe tools\fake_marker_game.py --no-answer 4   4번째 SHOW부터 답하지 않음
+venv\Scripts\python.exe tools\fake_marker_game.py --disconnect 4  4번째 SHOW에서 연결을 끊음
+venv\Scripts\python.exe tools\fake_marker_game.py --wrong-mm      180도 반대인 mm를 보냄
+```
+끝나면 캘리브레이션이 바뀌었는지, 시작 전과 똑같은지 알려 줍니다.
 
 **연결 확인 순서 (5분)**
 1. 엔진 켜기 (`run_ui.bat`) → 화면 위쪽에 포트 문제 표시가 없는지
@@ -1109,7 +1134,7 @@ Future<void> main() async {
 | 엔진 41단계 (2.7 그대로) | `TRACK CANCEL`의 `reason`에 `FALSE_START`(가짜 출발) 추가 - 공이 그대로 있는데 다른 물체를 쫓던 추적은 `RESULT` 없이 취소 |
 | 2026-12-24 수정 (2.7 그대로) | `TRACK CANCEL`의 `reason`에 `SHORT_TRACK`(짧은 궤적) 추가, 포트를 못 열면 화면 모드도 종료 |
 | 2026-12-24 수정 2 (2.7 그대로) | 자동 흐름의 `TRACK START`는 공이 시작 구역 원 밖으로 나가 퍼팅으로 확정될 때 보냄. 원 안에서 조금 움직인 것은 `TRACK START`·`CANCEL` 모두 없음 |
-| **2.8** (2026-12-24) | 흰 점(마커) 캘리브레이션: `ALIGN` `type:"MARKERS"`, `MARKER` 명령·이벤트 (10-14, 11-11). `LAYOUT`·`HELLO`의 `calibration.corners`는 소수 모서리를 정수로 반올림해 보냄. 기존 `ALIGN`은 그대로 |
+| **2.8** (2026-12-24) | 흰 점(마커) 캘리브레이션: `ALIGN` `type:"MARKERS"`, `MARKER` 명령·이벤트 (10-14, 11-11). `LAYOUT`·`HELLO`의 `calibration.corners`는 소수 모서리를 정수로 반올림해 보냄. 기존 `ALIGN`은 그대로. 시뮬레이터 명령 `SIM_MARKERS` |
 
 ### 17-2. 초기 손그림 규격과의 대응
 | 손그림 (앱 → 엔진) | JSON | 손그림 (엔진 → 앱) | JSON |

@@ -25,6 +25,12 @@ prepare_sim_settings()가 시뮬레이터 전용 파일 config/settings.sim.json
   1) 엔진 화면 버튼 (시뮬레이터일 때만 보임): 공 놓기 / 가상 퍼팅(홀인·정지·이탈·취소) / 공 치우기
   2) 마우스로 공을 끌었다 놓기 (당구 큐처럼, 끈 반대 방향으로)
   3) 게임이 보내는 명령: SIM_PUTT / SIM_PLACE / SIM_REMOVE (src/protocol_handler.py)
+
+마커(흰 점) 캘리브레이션
+----------------------
+진짜 현장에서는 게임이 프로젝터로 매트에 점을 비춘다. 시뮬레이터에는 프로젝터가 없으므로, 게임이 '켰다'(SHOWN)고
+답하면 그 점이 가상 매트의 그 자리에 비친 것으로 보고 그려 준다. 그래서 게임은 시뮬레이터용 코드를 따로 만들 필요가 없다.
+점 하나가 안 켜지거나 180도 반대에 비치는 고장은 SIM_MARKERS 명령으로 흉내 낸다 (한 번 끝나면 저절로 풀린다).
 """
 
 import json
@@ -267,6 +273,11 @@ class Simulator:
         self._drop: tuple[float, float] | None = None  # 카메라가 끊긴 구간 (시작, 끝)
         self.last_putt: dict | None = None  # 마지막으로 친 값 (화면 안내용)
 
+        # 마커 캘리브레이션의 고장 흉내 (SIM_MARKERS)
+        self._dots_skip: set[int] = set()  # 켰다고 해도 비치지 않는 점 번호
+        self._dots_rotated = False  # 게임이 말한 mm의 180도 반대 자리에 비친다 (게임이 틀린 mm를 보낸 것과 같다)
+        self._dots_used = False  # 이 흉내를 쓴 마커 캘리브레이션이 진행 중인지
+
     # ------------------------------------------------------------------
     # 엔진 연결
     # ------------------------------------------------------------------
@@ -296,6 +307,7 @@ class Simulator:
             logger.info("시뮬레이터: 결과 후 자동으로 공을 시작 구역에 다시 놓음")
             self.place(now)
         self._run_pending(now)
+        self._clear_dot_faults()
 
     # 가상 카메라가 묻는 것 -------------------------------------------------
     def frame_ball_mm(self):
@@ -308,6 +320,34 @@ class Simulator:
             if self.now >= end:
                 self._occlusion = None
         return position
+
+    def frame_dots(self) -> list[tuple[float, float, float]]:
+        """이번 프레임에 매트에 비친 흰 점들 [(x_mm, y_mm, 지름_mm)]. 마커 캘리브레이션 중이 아니면 빈 목록."""
+        session = self.engine.marker.session if self.engine is not None else None
+        if session is None:
+            return []
+        dots = []
+        for marker in session.markers:
+            if marker["no"] not in session.lit or marker["no"] in self._dots_skip:
+                continue
+            x, y = float(marker["x_mm"]), float(marker["y_mm"])
+            if self._dots_rotated:
+                x, y = self.mat_w - x, self.mat_h - y
+            dots.append((x, y, float(session.diameter_mm)))
+        return dots
+
+    def set_dot_faults(self, skip=(), rotated: bool = False) -> None:
+        """마커 캘리브레이션의 고장을 흉내 낸다 (SIM_MARKERS). 아무것도 주지 않으면 정상으로 돌아간다."""
+        self._dots_skip, self._dots_rotated = set(skip), rotated
+        if skip or rotated:
+            logger.info("시뮬레이터: 마커 고장 흉내 - 안 켜지는 점 %s, 180도 반대 %s", sorted(skip) or "없음", rotated)
+
+    def _clear_dot_faults(self) -> None:
+        """흉내를 쓴 마커 캘리브레이션이 끝났으면 푼다 (다음 시험이 이유 없이 실패하지 않게)."""
+        active = self.engine is not None and self.engine.marker.active
+        if self._dots_used and not active:
+            self.set_dot_faults()
+        self._dots_used = active
 
     def camera_blocked(self) -> bool:
         """'카메라 끊김' 재현 중인지."""

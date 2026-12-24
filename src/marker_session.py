@@ -110,6 +110,7 @@ class MarkerSession:
         self._events: list[dict] = []
         self._plan: list[list[int]] = []  # 앞으로 켤 점 목록들
         self._on: list[int] = []  # 지금 켜 달라고 한 점들
+        self.lit: list[int] = []  # 게임이 '켰다'고 답한 점들 (다음 답이 올 때까지 매트에 비치고 있다. 시뮬레이터가 그린다)
         self._deadline = float("inf")
         self._auto_deadline = float("inf")
         self._use_after = float("inf")  # 이 시각 뒤에 찍은 사진만 쓴다
@@ -338,6 +339,7 @@ class MarkerSession:
         if isinstance(step, bool) or step != self.step:
             return "bad_step"  # 지난 SHOW의 늦은 답
         if self.phase == Phase.WAIT_SHOWN:
+            self.lit = list(self._on)
             self.phase = Phase.COLLECT
             self._use_after = now + self.timeouts.settle
             self._deadline = self._use_after + self.timeouts.collect

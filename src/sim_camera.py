@@ -32,6 +32,8 @@ BACKGROUND_BGR = (40, 40, 40)  # 바닥: 짙은 회색 (흰 공 색 범위에 �
 MAT_COLOR_BGR = (55, 135, 55)  # 매트: 녹색 (채도가 높아서 흰 공 색 범위에 안 들어간다)
 BALL_COLOR_BGR = (245, 245, 245)  # 공: 흰색
 CUP_COLOR_BGR = (235, 235, 235)  # 컵: 흰색 (현장의 흰 홀컵처럼 공과 같은 색)
+# 마커 캘리브레이션: 프로젝터의 흰 점이 비친 곳이 얼마나 밝아지는지 (BGR). 녹색 매트에서는 초록이 더 많이 밝아진다
+DOT_LIGHT_BGR = (82, 110, 88)
 CUP_AREA_RATIO = 2.1  # 그림 속 컵 면적 = 공 면적의 이 배수 (현장 영상과 비슷하게)
 DEFAULT_BALL_DIAMETER_MM = 42.67
 
@@ -98,19 +100,25 @@ class SimLayout:
     def px_to_mm(self, x: float, y: float) -> tuple[float, float]:
         return (x - self.x0) / self.sx, (y - self.y0) / self.sy
 
-    def render(self, ball_mm) -> np.ndarray:
-        """공이 ball_mm(없으면 None)에 있는 매트 그림 한 장."""
+    def render(self, ball_mm, dots=()) -> np.ndarray:
+        """공이 ball_mm(없으면 None)에 있는 매트 그림 한 장. dots: 프로젝터로 비춘 흰 점 [(x_mm, y_mm, 지름_mm), ...]"""
         circles = [(self.mm_to_px(*hole), self.cup_radius_px, CUP_COLOR_BGR) for hole in self.holes_mm]
         if ball_mm is not None:
             circles.append((self.mm_to_px(*ball_mm), self.ball_radius_px, BALL_COLOR_BGR))
-        return draw_scene(self.frame_size, self.corners, MAT_COLOR_BGR, BACKGROUND_BGR, circles)
+        frame = draw_scene(self.frame_size, self.corners, MAT_COLOR_BGR, BACKGROUND_BGR, circles)
+        if dots:
+            # 빛은 물건을 가리지 않고 그 자리를 밝게만 한다 -> 덮어 그리지 않고 밝기를 더한다 (255를 넘으면 255)
+            spots = [(self.mm_to_px(x, y), diameter / 2 * self.sx, DOT_LIGHT_BGR) for x, y, diameter in dots]
+            frame = cv2.add(frame, draw_scene(self.frame_size, None, None, (0, 0, 0), spots))
+        return frame
 
 
 class SimCamera:
     """가상 카메라. Camera와 같은 메서드를 가진다.
 
-    world: 지금 그릴 장면을 알려 주는 객체 (src/simulator.py의 Simulator). 다음 두 가지를 쓴다:
+    world: 지금 그릴 장면을 알려 주는 객체 (src/simulator.py의 Simulator). 다음을 쓴다:
         world.frame_ball_mm()  이번 프레임에 그릴 공 위치 (mm, 안 보이면 None)
+        world.frame_dots()     마커 캘리브레이션 중 매트에 비친 흰 점들 (평소에는 빈 목록)
         world.camera_blocked() True면 카메라가 끊긴 것처럼 동작한다 ('카메라 끊김' 재현)
     pace: True면 실제 카메라처럼 fps에 맞춰 기다렸다가 프레임을 준다 (화면·통신과 함께 실행할 때).
           테스트에서는 False로 꺼서 기다리지 않는다.
@@ -160,7 +168,7 @@ class SimCamera:
                 time.sleep(wait)
                 now = time.perf_counter()
             self._next_frame_at = max(self._next_frame_at + 1.0 / self.fps, now)
-        return self.layout.render(self.world.frame_ball_mm())
+        return self.layout.render(self.world.frame_ball_mm(), self.world.frame_dots())
 
     def release(self) -> None:
         self._opened = False
