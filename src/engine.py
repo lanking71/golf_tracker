@@ -153,6 +153,12 @@ PARKED_LOG_AREA_RATIO = (0.35, 2.5)  # 버린 후보를 로그에 남기는 크�
 PARKED_LOG_MAX = 6  # 로그 한 줄에 적는 최대 위치 수
 PARKED_LOG_REPEAT_S = 600.0  # 같은 자리·같은 이유는 이 시간(초) 동안 한 번만 남긴다
 PARKED_START_CLEAR_MM = 150.0  # 시작점(지금 칠 공) 둘레 이 거리(mm) 안의 공은 기억하지 않는다
+# 놓인 공 자리를 본 결과 (_spot_status). '모름'은 치운 것도, 맞아서 떠난 것도 아니다
+SPOT_BALL = "ball"  # 공이 있다
+SPOT_UNSURE = "unsure"  # 공 색 덩어리는 있는데 크기·모양이 공과 다르다 (비춘 그림의 빛이 겹친 공 등)
+SPOT_EMPTY = "empty"  # 공 색 덩어리가 없다 = 비었다
+TOUCHING_MAX_RATIO = 2.6  # 맞닿은 두 공이 한 덩어리로 보일 때의 최대 크기 (공 예상 면적의 배수. 공 두 개 + 사이의 틈)
+SPOT_BLOB_MIN_RATIO = 0.2  # 공 예상 면적의 이 배수보다 작은 덩어리는 잔털 잡티로 보고 '비었다'고 한다
 PARKED_MARGIN_MM = 5.0  # 기억한 공 자리 = 그 공 중심에서 '공 반경 + 이 값'(mm) 안
 # 퍼팅 직전 사진과 지금 사진에서 공 둘레의 평균 밝기 차이가 이보다 작으면 '똑같다' (공이 새로 왔으면 차이가 훨씬 크다)
 PRE_PUTT_SAME_LEVEL = 15.0
@@ -172,6 +178,8 @@ COLLISION_NEAR_MM = 40.0  # (다른 공이 실제로 제자리를 떠났는지�
 # 굴러가는 맞은 공을 놓쳤다 -> 추적이 맞은 공으로 넘어가 '부딪친 궤적'이 그려졌다.
 STRUCK_MISS_DECAY = 0.85  # 맞은 공을 못 찾은 프레임마다 예상 속도에 곱한다 (매트 마찰로 서서히 느려진다고 봄)
 STRUCK_UNCERTAINTY_RATIO = 0.5  # 마지막으로 본 뒤 '속도 x 지난 시간 x 이 값'만큼 맞은 공 자리를 넓게 본다
+# 공을 맞힌 뒤 친 공을 이만큼 볼 때까지는 '맞히기 전 속도'로 갈 수 있는 거리를 잰다 (그 뒤에는 실제로 잰 속도)
+STRUCK_HITTER_SEEN = 3
 STRUCK_VELOCITY_SMOOTHING = 0.6  # 맞은 공 속도를 새로 잴 때 새 값의 비율 (좌표 흔들림에 속도가 튀지 않게)
 # 41단계: '가짜 출발' 검사 (_check_false_start 설명 참고)
 # 현장 로그: 공은 시작점에 그대로 있는데, 퍼터·발 등 공 색과 비슷한 다른 물체가 한 줄로 움직여서
@@ -2063,6 +2071,27 @@ class VisionEngine(QObject):
         """41단계: point(px) 바로 옆(FALSE_START_STILL_MM 안)에 공으로 보이는 덩어리가 있는지."""
         return self._find_still_ball(frame, point, FALSE_START_STILL_MM) is not None
 
+    def _spot_status(self, frame, point) -> str:
+        """놓인 공 자리(px)에 공이 있는지: SPOT_BALL(있음) / SPOT_UNSURE(모름) / SPOT_EMPTY(비었음).
+
+        현장 2026-12-24 id 2496: 비춘 그림의 빛 때문에 놓인 공이 x2.05로 크게 보여 크기에서 거절됐는데, 그것을
+        '치웠다'고 보고 기억에서 지웠다. 그 뒤 궤적이 그 공으로 넘어갔다. 그래서 공 색 덩어리가 정말 없을 때만 비었다고 본다.
+        """
+        if self._ball_still_at(frame, point):
+            return SPOT_BALL
+        radius = self._ball_radius_px(*point)
+        if frame is None or not radius:
+            return SPOT_UNSURE  # 볼 수 없으면 비었다고 말할 수도 없다
+        found = self.detector.blob_around(frame, point, radius * 3)
+        if found is None:
+            return SPOT_EMPTY
+        area, contour = found
+        if area < math.pi * radius * radius * SPOT_BLOB_MIN_RATIO:
+            return SPOT_EMPTY
+        # 덩어리가 그 자리를 덮고 있어야 한다 (바로 옆에 온 친 공은 테두리까지 공 반지름만큼 떨어져 있다)
+        inside = cv2.pointPolygonTest(contour.reshape(-1, 1, 2), (float(point[0]), float(point[1])), True)
+        return SPOT_UNSURE if inside >= -radius * 0.5 else SPOT_EMPTY
+
     def _find_still_ball(self, frame, point, within_mm: float) -> tuple[float, float] | None:
         """point(px)에서 within_mm 안에 있는 공 덩어리의 위치(px). 없으면 None.
 
@@ -2307,6 +2336,9 @@ class VisionEngine(QObject):
         if self.tracker.state != TrackerState.TRACKING:
             return
         if self._struck is not None:
+            if self.search.last_time != self._struck["hitter_t"]:
+                self._struck["hitter_t"] = self.search.last_time
+                self._struck["hitter_seen"] += 1
             self._follow_struck(frame, now)
             return
         if not self._parked_balls:
@@ -2327,9 +2359,12 @@ class VisionEngine(QObject):
             distance = math.hypot(last[0] - spot[0], last[1] - spot[1])
             if distance > reach + speed * HOLE_LOOKAHEAD_S or distance <= 0:
                 continue
-            if self._ball_still_at(frame, spot):
+            status = self._spot_status(frame, spot)
+            if status == SPOT_BALL:
                 self._parked_empty.pop(spot, None)
                 continue  # 그 공은 아직 제자리 -> 부딪치지 않았다 (옆을 지나가는 중)
+            if status == SPOT_UNSURE and not self._touches_hitter(frame, spot, last):
+                continue  # 크기·모양 때문에 공으로 못 본 것뿐이다 -> 치웠다고도, 맞았다고도 하지 않는다
             gone_before = self._was_empty_before_putt(spot)
             if gone_before or distance > possible or spot in self._parked_empty:
                 # 공이 닿기 전부터 비어 있다 = 퍼팅 직전에 치운 공의 자리. 한 장만 안 보인 것일 수 있어 두 번 확인한다
@@ -2356,6 +2391,9 @@ class VisionEngine(QObject):
                 "seen_t": now,
                 "missed": 0,
                 "margin": None,
+                "hitter_speed": self._ball_speed_mm(),  # 맞히기 전 친 공의 속도 (mm/초)
+                "hitter_seen": 0,  # 맞힌 뒤 친 공을 본 사진 수
+                "hitter_t": self.search.last_time,
             }
             self._parked_memory.drop(spot)
             self._vacated_spots.append(spot)
@@ -2368,6 +2406,21 @@ class VisionEngine(QObject):
             )
             self._follow_struck(frame, now)
             return
+
+    def _touches_hitter(self, frame, spot, last) -> bool:
+        """'모름'인 덩어리가, 친 공과 놓인 공이 맞닿아 한 덩어리로 보이는 것인지 (맞는 순간의 사진).
+
+        친 공이 놓인 공에 닿으면 두 중심 사이가 공 지름이다. 그 자리까지 덮는 공 두 개 크기의 덩어리면 맞닿은 것이다.
+        놓인 공 혼자 빛 때문에 크게 보이는 것이면 친 공이 닿는 자리까지는 덮지 않는다.
+        """
+        radius = self._ball_radius_px(*spot)
+        distance = math.hypot(last[0] - spot[0], last[1] - spot[1])
+        found = self.detector.blob_around(frame, spot, radius * 5) if radius and distance > 0 else None
+        if found is None or found[0] > math.pi * radius * radius * TOUCHING_MAX_RATIO:
+            return False
+        reach = 2.0 * radius / distance
+        contact = (spot[0] + (last[0] - spot[0]) * reach, spot[1] + (last[1] - spot[1]) * reach)
+        return cv2.pointPolygonTest(found[1].reshape(-1, 1, 2), contact, False) >= 0
 
     def _follow_struck(self, frame, now: float) -> None:
         """43단계: 맞은 공의 지금 위치를 찾아 기억한다 (예상 위치 주변에서 가장 가까운 공, 친 공 자리는 뺌).
@@ -2479,7 +2532,7 @@ class VisionEngine(QObject):
         if scan["part"] < PARKED_SCAN_PARTS:
             return
         self._parked_scan = None
-        self._finish_parked_scan(scan["found"], scan["rejected"], clear, now)
+        self._finish_parked_scan(frame, scan["found"], scan["rejected"], clear, now)
 
     def _parked_clear_areas(self) -> list[tuple[tuple[float, float], float]]:
         """'지금 칠 공'이 있는 곳 [(중심 mm, 반경 mm)]: 이 안의 공은 다른 공으로 기억하지 않는다.
@@ -2516,11 +2569,13 @@ class VisionEngine(QObject):
                 return "" if distance < self.ball["diameter_mm"] else f"시작점 근처 ({distance:.0f}mm)"
         return None
 
-    def _finish_parked_scan(self, found, rejected, clear, now: float) -> None:
+    def _finish_parked_scan(self, frame, found, rejected, clear, now: float) -> None:
         """매트를 한 번 다 봤다: 기억을 고치고, 달라진 것과 버린 후보의 이유를 로그에 남긴다."""
         memory = self._parked_memory
         before = len(memory.positions())
-        missed = memory.update(found, lambda pos: self._same_ball_radius_px(pos))
+        missed = memory.update(
+            found, self._same_ball_radius_px, lambda pos: self._spot_status(frame, pos) != SPOT_EMPTY
+        )
         self._forget_parked_near_start(clear)
         if self.tracker.state == TrackerState.ARMED:
             self._log_parked_rejects(missed, rejected, now)
@@ -2543,6 +2598,7 @@ class VisionEngine(QObject):
                 self._parked_memory.drop(spot.pos)
             else:
                 spot.pos, spot.seen = position, spot.seen + 1
+        self._parked_memory.merge(self._same_ball_radius_px)
         self._log_parked_count(before)
 
     def _log_parked_count(self, before: int) -> None:
@@ -2576,6 +2632,15 @@ class VisionEngine(QObject):
             more = f" 외 {len(texts) - PARKED_LOG_MAX}개" if len(texts) > PARKED_LOG_MAX else ""
             logger.info("다른 공 찾기에서 뺀 후보: %s%s", ", ".join(texts[:PARKED_LOG_MAX]), more)
 
+    def _can_be_parked(self, x: float, y: float) -> bool:
+        """놓인 공으로 기억해도 되는 자리인지 (매트 안이고, 컵 같은 고정 물체 자리가 아님)."""
+        if not self.calibration.is_inside(x, y):
+            return False
+        return not (
+            self.static_objects.objects
+            and self.static_objects.is_static_candidate(x, y, True, self._ball_radius_px(x, y))
+        )
+
     def _tracked_ball_covers(self, x: float, y: float) -> bool:
         """추적 중인 공을 방금 (x, y)에 거의 겹치는 곳에서 봤는지. 그렇다면 그 자리에 다른 공이 있을 수 없다.
 
@@ -2596,7 +2661,7 @@ class VisionEngine(QObject):
         한 장에서 공을 못 찾은 것만으로는 믿지 않는다. 마지막으로 매트를 봤을 때도 안 보였거나,
         그 자리가 지금(비어 있음)과 똑같이 보일 때만 비어 있었다고 본다.
         """
-        if self._pre_putt_frame is None or self._find_still_ball(self._pre_putt_frame, spot, FALSE_START_STILL_MM) is not None:
+        if self._pre_putt_frame is None or self._spot_status(self._pre_putt_frame, spot) != SPOT_EMPTY:
             return False
         remembered = self._parked_memory.nearest(spot, 1.0)
         return (remembered is not None and remembered.missed > 0) or self._same_as_before_putt(*spot)
@@ -2623,6 +2688,8 @@ class VisionEngine(QObject):
             return False  # 시작점 둘레는 '가짜 출발' 검사가 따로 본다
         if not self._same_as_before_putt(x, y):
             return False
+        if not self._can_be_parked(x, y):
+            return True  # 매트 밖의 물체나 컵: 공으로 보지 않지만 '놓인 공'도 아니다
         self._parked_memory.remember((x, y), self._same_ball_radius_px((x, y)))
         logger.info("퍼팅 직전 사진에도 있던 공이라 거름 - %s", _mm_text(mm))
         return True
@@ -2630,6 +2697,17 @@ class VisionEngine(QObject):
     # ------------------------------------------------------------------
     # 5번 규칙: 굴러가던 공이 갑자기 옆으로 튀어 멈춘 공으로 바뀌면 받아들이지 않는다
     # ------------------------------------------------------------------
+    def _ball_speed_mm(self) -> float:
+        """추적 중인 공의 지금 속도(mm/초). 두 가지로 잰 것 중 빠른 쪽 (검색 예상용 속도, 마지막 두 위치의 속도)."""
+        last = self.search.last_position
+        last_mm = self.calibration.pixel_to_real(*last) if last is not None else None
+        speed = 0.0
+        for vx, vy in (self.search.velocity, self.tracker.last_velocity_px or (0.0, 0.0)):
+            ahead_mm = self.calibration.pixel_to_real(last[0] + vx * 0.05, last[1] + vy * 0.05) if last_mm else None
+            if ahead_mm is not None:
+                speed = max(speed, math.hypot(ahead_mm[0] - last_mm[0], ahead_mm[1] - last_mm[1]) / 0.05)
+        return speed
+
     def _is_unreachable(self, x: float, y: float) -> bool:
         """추적 중인 공이 마지막으로 보인 뒤 지난 시간 동안 (x, y)까지 갈 수 없는지.
 
@@ -2639,7 +2717,6 @@ class VisionEngine(QObject):
         if (
             not self.tracker.side_jump_check
             or self.tracker.provisional
-            or self._struck is not None  # 부딪친 뒤에는 친 공의 속도를 추측해서 쓰므로 믿을 수 없다
             or last is None
             or seen_at is None
             or now is None
@@ -2647,13 +2724,11 @@ class VisionEngine(QObject):
             or not self.calibration.is_calibrated()
         ):
             return False
-        # 속도는 두 가지로 잰 것 중 빠른 쪽 (검색 예상용 속도, 마지막 두 위치의 속도)
-        speed = 0.0
+        speed = self._ball_speed_mm()
+        if self._struck is not None and self._struck["hitter_seen"] < STRUCK_HITTER_SEEN:
+            # 방금 다른 공을 맞혔다: 지금 속도는 추측한 값이라 믿을 수 없다. 부딪쳐서 더 빨라질 수는 없으므로 맞히기 전 속도로 본다
+            speed = max(speed, self._struck["hitter_speed"])
         last_mm = self.calibration.pixel_to_real(*last)
-        for vx, vy in (self.search.velocity, self.tracker.last_velocity_px or (0.0, 0.0)):
-            ahead_mm = self.calibration.pixel_to_real(last[0] + vx * 0.05, last[1] + vy * 0.05)
-            if last_mm is not None and ahead_mm is not None:
-                speed = max(speed, math.hypot(ahead_mm[0] - last_mm[0], ahead_mm[1] - last_mm[1]) / 0.05)
         here_mm = self.calibration.pixel_to_real(x, y)
         if last_mm is None or here_mm is None:
             return False
@@ -2780,14 +2855,32 @@ class VisionEngine(QObject):
         before = self._pre_putt_frame
         if before is None or self.last_raw_frame is None or before.shape != self.last_raw_frame.shape:
             return True
-        return self._same_as_before_putt(x, y) or self._find_still_ball(before, (x, y), FALSE_START_STILL_MM) is not None
+        # 공 색 덩어리가 있었는데 크기 때문에 공인지 모르는 경우도 '있었다'로 본다 (놓인 공으로 넘어가지 않는 쪽이 안전하다)
+        return self._same_as_before_putt(x, y) or self._spot_status(before, (x, y)) != SPOT_EMPTY
 
     def _near_parked_ball(self, x: float, y: float) -> bool:
         """42단계: (x, y)가 기억한 다른 공 자리인지 (추적 중에만 쓴다)."""
         if not self._parked_balls or self._tracked_ball_covers(x, y):
             return False
         radius = (self._ball_radius_px(x, y) or 0.0) + (self.calibration.mm_radius_to_px((x, y), PARKED_MARGIN_MM) or 0.0)
-        return any(math.hypot(x - px, y - py) <= radius for px, py in self._parked_balls)
+        for spot in self._parked_memory.spots:
+            if spot.confirmed and math.hypot(x - spot.pos[0], y - spot.pos[1]) <= radius:
+                if not (spot.unsure and self._rolled_onto_unsure_spot(x, y)):
+                    return True
+        return False
+
+    def _rolled_onto_unsure_spot(self, x: float, y: float) -> bool:
+        """공이 있는지 '모르는' 자리에 친 공이 굴러온 것인지.
+
+        정말 치운 공의 자리가 '모름'으로 남아 있으면, 거기 굴러와 멈춘 새 공까지 계속 버리게 된다.
+        그래서 (1) 퍼팅 직전 사진과 다르게 보이고 (2) 친 공이 마지막 위치에서 굴러올 수 있는 거리면 친 공으로 본다.
+        """
+        last, seen_at, now = self.search.last_position, self.search.last_time, self._clock_hint
+        if self._pre_putt_frame is None or last is None or seen_at is None or now is None:
+            return False
+        rolled = math.hypot(*self.search.velocity) * max(0.0, now - seen_at) * REACH_SPEED_RATIO
+        reach = rolled + 2.0 * (self._ball_radius_px(x, y) or 0.0)
+        return math.hypot(x - last[0], y - last[1]) <= reach and not self._same_as_before_putt(x, y)
 
     def _waiting_for_ball(self) -> bool:
         """자동 흐름이 공이 놓이기를 기다리는 중인지 (시작점 없는 READY, 결과가 나온 FINISHED)."""
