@@ -9,6 +9,8 @@ UI 없이도 테스트할 수 있다. 상세 규격은 docs/PROTOCOL.md 참고.
 응답에 그대로 되돌려 준다 (요청과 응답을 짝지을 때 쓴다):
     ALIGN       매트 정렬(캘리브레이션). 기본은 자동 검출. 선택: width_mm, height_mm,
                 corners(모서리 4점을 직접 전달), use_saved(저장된 캘리브레이션 재사용)
+                type=MARKERS: 흰 점(마커) 캘리브레이션 시작 (2.8). 그 뒤의 대화는 MARKER로 한다
+    MARKER      마커 캘리브레이션 진행 (2.8). type=SHOWN/SAVE/CANCEL/RETRY/MANUAL
     SET_ADDR    어드레스(공을 놓을) 위치를 매트 mm 좌표로 지정. 선택: radius_mm
     INIT        type=BALL: 지금 보이는 공을 시작점으로 등록
     ADD         type=BALL: 추적 대기(READY -> ARMED). 공이 움직이면 자동으로 TRACKING
@@ -36,6 +38,7 @@ UI 없이도 테스트할 수 있다. 상세 규격은 docs/PROTOCOL.md 참고.
     LAYOUT      event=CHANGED: 매트 크기·시작 구역·홀컵 좌표·캘리브레이션이 바뀜 (2.7)
     ADDR        event=IN/OUT: 공이 어드레스 위치 안으로 들어오거나 나갈 때 1회
     RESULT      추적이 끝났을 때(정지/이탈/홀인) 결과 1회
+    MARKER      event=SHOW/RESULT/END: 마커 캘리브레이션 진행 (2.8). 시작한 앱에만 보낸다 (src/marker_link.py)
 
 명령에 대한 응답은 그 명령을 보낸 앱에게만 간다. 좌표는 모두 매트 mm 좌표이고
 원점은 좌상단이다.
@@ -64,7 +67,9 @@ logger = logging.getLogger("protocol")
 # 2.7: LAYOUT 명령(매트 크기·시작 구역·홀컵 좌표·캘리브레이션 좌표 조회)과 LAYOUT event=CHANGED(바뀌면 모든 앱에
 #      알림) 추가. HELLO.calibration(매트 네 모서리 픽셀·화면 크기·픽셀->mm 변환표·유효 여부) 추가.
 #      HELLO.holes는 카메라 사진이 오기 전에도 저장된 홀컵(직접 지정)을 담는다.
-PROTOCOL_VERSION = "2.7"
+# 2.8: 흰 점(마커) 캘리브레이션 - ALIGN type=MARKERS로 시작, MARKER 명령(SHOWN/SAVE/CANCEL/RETRY/MANUAL)과
+#      MARKER 이벤트(SHOW/RESULT/END, 시작한 앱에만). 기존 ALIGN의 동작과 응답은 그대로다.
+PROTOCOL_VERSION = "2.8"
 
 # config/settings.json의 "protocol" 항목에 없을 때 쓸 기본값
 DEFAULT_ADDR_RADIUS_MM = 100
@@ -101,6 +106,7 @@ class ProtocolHandler:
                 명령에 대한 응답에 쓴다. 없으면 응답도 모두에게 보낸다.
         """
         self._engine = engine
+        self._client = None  # 지금 처리 중인 명령을 보낸 앱 (마커 캘리브레이션은 시작한 앱의 명령만 받는다)
         self._send = send
         self._send_to = send_to
 
@@ -155,12 +161,14 @@ class ProtocolHandler:
         응답을 그 앱에만 보내고, 없으면 모두에게 보낸다. 명령에 "id"가 있으면
         응답에 그대로 붙여서 돌려준다.
         """
+        self._client = client
         self._reply = self._reply_function(client)
         self._request_id = message.get("id", _NO_ID)
         try:
             cmd = message.get("cmd")
             handlers = {
                 "ALIGN": self._cmd_align,
+                "MARKER": self._cmd_marker,
                 "SET_ADDR": self._cmd_set_addr,
                 "INIT": self._cmd_init,
                 "ADD": self._cmd_add,
@@ -196,6 +204,7 @@ class ProtocolHandler:
                 logger.exception("명령 처리 중 오류: %s", cmd)
                 self._respond({"cmd": "ERROR", "reason": "internal_error", "received": cmd})
         finally:
+            self._client = None
             self._reply = self._send
             self._request_id = _NO_ID
 
@@ -287,7 +296,8 @@ class ProtocolHandler:
         matrix = cal.matrix
         return {
             "valid": cal.is_calibrated(),
-            "corners": [[int(x), int(y)] for x, y in cal.corners],
+            # 마커로 맞춘 모서리는 소수다. 앱이 정수로 읽던 칸이라 가까운 정수로 보낸다 (정확한 값은 matrix에 있다)
+            "corners": [[round(x), round(y)] for x, y in cal.corners],
             "frame_w": int(frame_size[0]) if frame_size else None,
             "frame_h": int(frame_size[1]) if frame_size else None,
             "matrix": [[round(float(v), 9) for v in row] for row in matrix.tolist()] if matrix is not None else None,
@@ -426,6 +436,8 @@ class ProtocolHandler:
 
     def _cmd_align(self, message: dict) -> None:
         """매트를 자동 검출해 캘리브레이션한다. 크기(width_mm/height_mm)가 오면 함께 적용한다."""
+        if message.get("type") == "MARKERS":
+            return self._align_markers(message)
         if message.get("type", "REQ") != "REQ":
             return self._ng("ALIGN", "bad_type")
 
@@ -461,6 +473,34 @@ class ProtocolHandler:
             "corners": [list(corner) for corner in self.calibration.corners],
         })
         self._engine.changed.emit()
+
+    # ------------------------------------------------------------------
+    # 2.8: 흰 점(마커) 캘리브레이션 (docs/계획_마커캘리브레이션.md 1장)
+    # ------------------------------------------------------------------
+    def _align_markers(self, message: dict) -> None:
+        """ALIGN type=MARKERS: 시작한다. OK는 '시작했다'는 뜻이고, 저장(SAVE) 전에는 기존 캘리브레이션이 그대로다."""
+        if message.get("corners") is not None or message.get("use_saved", False) is not False:
+            return self._ng("ALIGN", "bad_option")  # 모서리를 얻는 다른 방법과 함께 쓸 수 없다
+        marker = self._engine.marker
+        mode = message.get("mode")
+        started = marker.start(message.get("markers"), mode, message.get("diameter_mm", 80), client=self._client)
+        if isinstance(started, str):
+            return self._ng("ALIGN", started)
+        self._respond({"cmd": "ALIGN", "result": "OK", "method": "markers", "mode": mode, "session": started})
+        marker.flush()  # 응답을 먼저 보내고 첫 SHOW를 보낸다
+
+    def _cmd_marker(self, message: dict) -> None:
+        """MARKER 명령: 켰다(SHOWN), 저장·취소·다시·수동. 응답을 먼저 보내고 그 뒤에 SHOW/RESULT/END를 보낸다."""
+        marker, kind = self._engine.marker, message.get("type")
+        reply = {"cmd": "MARKER", "type": kind, "result": "OK", "session": message.get("session")}
+        if kind == "SHOWN":
+            reply["step"] = message.get("step")
+        reason = marker.command(message, self._client)
+        if reason is not None:
+            logger.info("명령 거절: MARKER %s -> NG (%s)", kind, reason)
+            reply = {**reply, "result": "NG", "reason": reason}
+        self._respond(reply)
+        marker.flush()
 
     def _cmd_set_addr(self, message: dict) -> None:
         """어드레스(공을 놓을) 위치를 mm 좌표로 저장한다."""

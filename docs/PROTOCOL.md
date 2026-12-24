@@ -1,4 +1,4 @@
-# 볼 트래커 통신 규격 (프로토콜 v2.7 · 엔진 40단계 기준)
+# 볼 트래커 통신 규격 (프로토콜 v2.8)
 
 **메인 컨트롤(Flutter 앱·게임) 개발자에게 전달하는 문서입니다. 이 문서만 보면 연동하고, 문제가 생겼을 때 원인을 찾을 수 있습니다.**
 
@@ -6,6 +6,7 @@
 - **메인 컨트롤**(Flutter 앱·게임): 엔진에 접속해서 명령을 보내고 결과를 받습니다. **클라이언트**입니다.
 
 > 문서 고침: 2026-12-01. 화면 180도 회전(31단계)·매트 4420x1920(30단계)·홀컵 직접 지정(31·37단계)·시작 구역 밖 공 무시(39단계) 이후 상황을 반영했습니다.
+> **2.8 (2026-12-24)**: 흰 점(마커) 캘리브레이션 추가 — 10-14, 11-11. 기존 명령·필드는 그대로라 2.7용 앱도 고치지 않고 동작합니다.
 > **2.7 (2026-12-02, 엔진 40단계)**: 기존 명령·필드는 그대로라 2.6용 앱도 동작합니다. 추가·변경:
 > - `LAYOUT` 명령(매트 크기·시작 구역·홀컵·캘리브레이션 좌표를 언제든 조회)과 `LAYOUT` `event:"CHANGED"` 알림(바뀌면 모든 앱에 자동 전송) — 10-13, 11-10
 > - `HELLO.calibration`: 캘리브레이션 좌표값(매트 네 모서리 픽셀·화면 크기·픽셀→mm 변환표·유효 여부) — 11-1
@@ -365,6 +366,8 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | `GET_RESULT` | 마지막 결과 다시 받기 | `RESULT` |
 | `PING` | 연결 확인 | `PONG` |
 | `LAYOUT` | 매트 크기·시작 구역·홀컵·캘리브레이션 좌표 받기 (2.7) | `LAYOUT` |
+| `ALIGN` `type:"MARKERS"` | 흰 점(마커) 캘리브레이션 시작 (2.8, 10-14) | `ALIGN` |
+| `MARKER` | 마커 캘리브레이션 진행: 켰다·저장·취소·다시·수동 (2.8, 10-14) | `MARKER` |
 | `SIM_PUTT` / `SIM_PLACE` / `SIM_REMOVE` | 가상 퍼팅 (시뮬레이터 모드만) | 같은 이름 |
 
 ### 10-1. ALIGN: 매트 캘리브레이션
@@ -381,7 +384,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | 자동 검출 | 아무것도 안 붙임 | 녹색 매트를 영상에서 찾음. 매트 모양에 따라 **틀린 4점으로 성공**할 수 있음 | 쓰지 마세요 |
 
 - `width_mm`, `height_mm` (선택): 매트 크기를 바꿉니다. **지금 매트(4420×1920)와 다른 값을 보내면 안 됩니다.** 보통은 빼세요.
-- `type`: `"REQ"` (생략 가능).
+- `type`: `"REQ"` (생략 가능). `"MARKERS"`는 마커 캘리브레이션 시작입니다 (10-14).
 - `corners`와 `use_saved`를 함께 보내면 `bad_option`.
 - 응답 (성공하면 상태 `CALIBRATING`. **자동 흐름이 켜져 있으면 바로 `READY`** - 2.7, 아래 주의):
   ```json
@@ -508,6 +511,126 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 - 변환표 쓰는 법 (픽셀 (px, py) → mm): `w = m[2][0]*px + m[2][1]*py + m[2][2]`, `x_mm = (m[0][0]*px + m[0][1]*py + m[0][2]) / w`, `y_mm = (m[1][0]*px + m[1][1]*py + m[1][2]) / w`.
   엔진이 좌표를 모두 mm로 바꿔서 보내므로 **보통 앱은 이 계산을 할 필요가 없습니다** (카메라 영상을 앱이 따로 받아 그 위에 그릴 때 등에만).
 - **주의**: `corners`는 화면 회전·렌즈 보정·해상도가 바뀌면 맞지 않습니다. 저장해 두었다가 `ALIGN corners`로 되돌려 보내지 말고 `ALIGN use_saved`를 쓰세요.
+- (2.8) 마커로 맞춘 모서리는 소수입니다. `calibration.corners`에는 가까운 **정수로 반올림**해서 보내고, 정확한 값은 `matrix`에 들어 있습니다.
+
+### 10-14. 마커(흰 점) 캘리브레이션 (2.8)
+
+게임이 매트에 흰 점 4개를 차례로 비추고, 엔진이 그 점을 찾아 캘리브레이션합니다. **사람이 저장을 누르기 전에는 기존 캘리브레이션이 바뀌지 않습니다.**
+
+**게임이 꼭 지킬 것**
+1. `HELLO.version`이 `2.8` 이상일 때만 이 기능을 보여 줍니다. (숫자로 비교: `2.10`은 `2.8`보다 새 버전)
+2. `SHOWN`은 그림이 **실제로 화면에 그려진 뒤에** 보냅니다. 명령을 받자마자 보내면 엔진이 이전 그림을 찍습니다.
+3. `on`에 적힌 점**만** 켭니다. `[]`이면 점과 숫자를 **모두** 끕니다. 배경은 검게 두고 다른 그림을 비추지 않습니다.
+4. `SAVE`는 **사람이 확인 버튼을 눌렀을 때만** 보냅니다. 결과를 받고 자동으로 보내면 안 됩니다.
+5. `END`를 받거나 연결이 끊기면 무조건 원래 화면으로 돌아갑니다.
+6. 자동으로 찾는 중 엔진에서 **10초** 동안 아무 소식이 없으면 `CANCEL`을 보내고 원래 화면으로 돌아갑니다.
+
+따라 할 본보기: `tools/fake_marker_game.py` (14절).
+
+#### 순서
+```
+자동
+게임 → ALIGN type=MARKERS mode=auto        엔진 → ALIGN OK (session 7)
+엔진 → SHOW step1 on=[]                    게임 → SHOWN step1   (모두 끈 사진)
+엔진 → SHOW step2 on=[1]                   게임 → SHOWN step2   (1번 켠 사진)
+엔진 → SHOW step3 on=[]                    게임 → SHOWN step3
+  ... 2, 3, 4번 점도 같은 방법. 마지막은 step9 on=[] ...
+엔진 → RESULT
+  OK:  사람이 확인 → 게임 → SAVE → 엔진 → SAVE OK → END saved=true → LAYOUT CHANGED (모든 앱)
+  NG:  게임 → RETRY / MANUAL / CANCEL   (RETRY를 해도 step 번호는 이어서 커진다)
+
+수동
+게임 → ALIGN type=MARKERS mode=manual (또는 결과를 받은 뒤 MANUAL)
+엔진 → SHOW step1 on=[]                    게임 → SHOWN step1
+엔진 → SHOW step2 on=[1,2,3,4]             게임 → SHOWN step2
+사람이 엔진 화면에서 1 → 2 → 3 → 4번 점을 클릭 → 엔진 → RESULT → SAVE 또는 CANCEL → END
+```
+> **수동은 아직 쓸 수 없습니다.** 클릭할 엔진 화면을 만들기 전이라 지금 엔진은 `no_ui`로 거절합니다. 신호의 모양은 위와 같게 유지됩니다.
+
+자동은 보통 10초쯤 걸립니다. 진행 중 엔진 상태(`STATUS.state`)는 `CALIBRATING`이고, 공을 찾지 않습니다. 이때 다른 `ALIGN`, `INIT`, `ADD`, `ABORT`, `RESET`은 모두 `NG`입니다.
+
+#### ① 시작 (게임 → 엔진)
+```json
+{"cmd":"ALIGN","type":"MARKERS","mode":"auto","diameter_mm":80,"id":31,
+ "markers":[{"no":1,"x_mm":4270,"y_mm":1770},{"no":2,"x_mm":150,"y_mm":1770},
+            {"no":3,"x_mm":150,"y_mm":150},{"no":4,"x_mm":4270,"y_mm":150}]}
+```
+| 필드 | 뜻 |
+|---|---|
+| `mode` | `"auto"`(자동) 또는 `"manual"`(수동). 꼭 필요 |
+| `diameter_mm` | 점의 지름. 생략하면 80 |
+| `markers` | 점 4개의 번호(`no` 1~4)와 **점 중심의 매트 mm 좌표**(6-2절 좌표계) |
+
+- 점은 매트 끝에서 **150mm 안쪽**에 두세요. 끝에 두면 점이 바닥으로 넘어가 위치가 최대 약 24mm 틀어집니다. mm에는 안쪽으로 옮긴 값을 이미 적용해서 보냅니다.
+- 위 예시는 게임의 "매트 180도 돌리기"가 켜져 있을 때의 값입니다. **번호와 mm의 짝을 외워 쓰지 말고, 각 번호의 점이 실제로 비치는 자리의 mm를 보내세요.** 짝이 180도 반대면 `rotated_180`으로 실패합니다.
+- 매트 크기는 바꿀 수 없습니다. `HELLO.mat_w_mm`/`mat_h_mm`에 맞춰 계산하세요.
+
+응답. `OK`는 "시작했다"는 뜻이고, 캘리브레이션이 끝났다는 뜻이 아닙니다. `session`을 기억했다가 모든 `MARKER` 명령에 붙입니다.
+```json
+{"cmd":"ALIGN","result":"OK","method":"markers","mode":"auto","session":7,"id":31}
+{"cmd":"ALIGN","result":"NG","reason":"bad_state","id":31}
+```
+| NG `reason` | 뜻 |
+|---|---|
+| `bad_state` | 추적 대기(`ARMED`)·추적 중. 공을 치우고 다시 시작 |
+| `busy` | 다른 마커 캘리브레이션이 진행 중 |
+| `bad_option` | `mode`나 `diameter_mm`가 틀렸거나 `corners`/`use_saved`와 함께 보냄 |
+| `bad_markers` | 점이 4개가 아님, 번호 중복, 숫자 아님, 매트 밖, 점들이 너무 가깝거나 한 줄 |
+| `no_frame` | 카메라 영상 없음 |
+| `no_ui` | 엔진에 클릭할 화면이 없어 수동을 할 수 없음 |
+
+2.7 이하 엔진은 이 명령을 `bad_type`으로 거절합니다 (기존 캘리브레이션은 그대로).
+
+#### ② 켰다 (게임 → 엔진)
+`SHOW`(11-11)를 받아 점을 켜거나 끈 뒤 보냅니다. `step`은 받은 `SHOW`의 번호입니다.
+```json
+{"cmd":"MARKER","type":"SHOWN","session":7,"step":2}
+{"cmd":"MARKER","type":"SHOWN","result":"OK","session":7,"step":2}
+```
+
+#### ③ 선택 (게임 → 엔진)
+```json
+{"cmd":"MARKER","type":"SAVE","session":7}
+{"cmd":"MARKER","type":"RETRY","session":7}
+{"cmd":"MARKER","type":"MANUAL","session":7}
+{"cmd":"MARKER","type":"CANCEL","session":7}
+```
+| `type` | 하는 일 | 할 수 있는 때 |
+|---|---|---|
+| `SAVE` | 새 캘리브레이션을 저장하고 끝냄 | 성공 결과를 받은 뒤 |
+| `RETRY` | 처음부터 다시 | 결과를 받은 뒤 (성공이어도 됨) |
+| `MANUAL` | 수동으로 바꿔 처음부터 다시 | 결과를 받은 뒤 (성공이어도 됨) |
+| `CANCEL` | 저장하지 않고 끝냄 | 언제든 |
+
+응답 (모든 `MARKER` 명령이 같은 모양. `id`를 붙였으면 `id`도 돌아옵니다):
+```json
+{"cmd":"MARKER","type":"SAVE","result":"OK","session":7}
+{"cmd":"MARKER","type":"SAVE","result":"NG","session":7,"reason":"bad_state"}
+```
+| NG `reason` | 뜻 |
+|---|---|
+| `no_session` | 진행 중인 마커 캘리브레이션이 없음 (시간 초과로 막 끝난 때도) |
+| `not_owner` | 시작한 앱이 아님 |
+| `bad_session` | `session` 번호가 다름 |
+| `bad_step` | 지난 `SHOW`의 늦은 답이거나 번호가 틀림 |
+| `bad_type` | 없는 `type` |
+| `bad_state` | 지금 할 수 없는 선택 (예: 실패 결과 뒤 `SAVE`) |
+| `no_ui` | 수동을 할 수 없음 |
+
+저장하다 디스크 오류가 나면 `{"cmd":"ERROR","reason":"internal_error","received":"MARKER"}`가 옵니다. 기존 값은 그대로이고 `SAVE`를 다시 보낼 수 있습니다.
+
+#### 시간 초과
+모두 엔진이 재고, 넘으면 저장하지 않고 `END`를 보냅니다 (값은 엔진 설정 `marker.timeouts_s`).
+
+| 기다리는 것 | 제한 | `END.reason` |
+|---|---|---|
+| `SHOW` 뒤 게임의 `SHOWN` | 3초 | `show_timeout` |
+| `SHOWN` 뒤 화면 안정 | 0.5초 (고정 대기) | - |
+| 한 단계의 사진 10장 모으기 | 5초 | `camera_lost` |
+| 자동 찾기 전체 | 60초 | `auto_timeout` |
+| 실패한 뒤 사람의 선택 | 60초 | `choice_timeout` |
+| 수동에서 마지막 클릭 뒤 | 180초 | `manual_timeout` |
+| 성공한 뒤 저장/취소 | 120초 | `confirm_timeout` |
 
 ---
 
@@ -515,7 +638,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 
 ### 11-1. HELLO: 접속 인사 (접속 직후 1번)
 ```json
-{"cmd":"HELLO","version":"2.7","state":"READY","calibrated":true,"camera":"OK","profile":"빨강",
+{"cmd":"HELLO","version":"2.8","state":"READY","calibrated":true,"camera":"OK","profile":"빨강",
  "frame_w":1920,"frame_h":1080,
  "holes":[{"id":1,"x_mm":2166.3,"y_mm":142.2},{"id":2,"x_mm":2873.0,"y_mm":147.6}, "... 9개"],
  "auto":true,"start_zone":{"x_mm":375.2,"y_mm":956.4,"radius_mm":150.0},
@@ -525,7 +648,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 ```
 | 필드 | 뜻 | 앱이 할 일 |
 |---|---|---|
-| `version` | 프로토콜 버전 `"2.7"`. 앞자리가 바뀌면 호환 안 됨 | 앞자리 확인 |
+| `version` | 프로토콜 버전 `"2.8"`. 앞자리가 바뀌면 호환 안 됨 | 앞자리 확인 |
 | `state` | 지금 상태 (7절) | |
 | `calibrated` | 쓸 수 있는 캘리브레이션이 있는지 | `false`면 엔진 화면에서 캘리브레이션 필요 |
 | `camera` | `"OK"` / `"LOST"` | `LOST`면 카메라 확인 안내 |
@@ -651,6 +774,53 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
   - 캘리브레이션 다시 하기, 앱의 `ALIGN` 성공 (모서리·매트 크기 변경), 캘리브레이션이 무효가 됨 (`valid:false`)
 - 앱은 받은 값으로 게임 화면의 그린·홀컵·시작 위치를 다시 그리면 됩니다.
 
+### 11-11. MARKER: 마커 캘리브레이션 진행 (2.8)
+**시작한 앱에만** 갑니다. 명령의 응답에는 `result`와 `type`이, 이 이벤트에는 `event`가 있습니다. (`RESULT`에는 `event`와 `result`가 둘 다 있으니 `event`가 있는지부터 보세요.)
+
+**SHOW: 이 점들만 켜라** (`on`이 `[]`이면 모두 끄기)
+```json
+{"cmd":"MARKER","event":"SHOW","session":7,"step":2,"on":[1],"timeout_ms":3000}
+```
+
+**RESULT: 찾은 결과.** 성공이어도 아직 저장하지 않았고, `timeout_ms` 동안 확인을 기다립니다.
+```json
+{"cmd":"MARKER","event":"RESULT","session":7,"result":"OK","mode":"auto",
+ "markers":[{"no":1,"result":"OK","x_px":1790.1,"y_px":863.3},{"no":2,"result":"OK","x_px":211.8,"y_px":882.8},
+            {"no":3,"result":"OK","x_px":235.8,"y_px":267.8},{"no":4,"result":"OK","x_px":1777.1,"y_px":248.2}],
+ "corners":[[182.0,213.0],[1832.0,192.0],[1849.0,921.0],[152.0,942.0]],
+ "warnings":[],"timeout_ms":120000}
+```
+실패하면 `reason`이 있고 `corners`가 없습니다.
+```json
+{"cmd":"MARKER","event":"RESULT","session":7,"result":"NG","mode":"auto","reason":"marker_not_found",
+ "markers":[{"no":1,"result":"OK","x_px":1790.1,"y_px":863.3},{"no":2,"result":"OK","x_px":211.8,"y_px":882.8},
+            {"no":3,"result":"NG","reason":"not_found"},{"no":4,"result":"OK","x_px":1777.1,"y_px":248.2}],
+ "warnings":[],"timeout_ms":60000}
+```
+| 실패 `reason` | 뜻 |
+|---|---|
+| `marker_not_found` | 못 찾은 점이 있음. 점마다 이유: `not_found`(밝아진 곳 없음), `ambiguous`(여러 곳이 밝아짐), `bad_size`(크기가 다름) |
+| `rotated_180` | 게임이 보낸 mm가 실제 점의 자리와 180도 반대 |
+| `mirrored` | 좌우 또는 상하가 뒤집힘 |
+| `bad_corners` | 계산한 매트가 올바른 사각형이 아님 |
+| `corners_out_of_frame` | 계산한 매트 끝이 카메라 화면 밖 |
+
+| 경고 `warnings` (저장은 가능) | 뜻 |
+|---|---|
+| `dot_not_round` | 점이 둥글지 않음 |
+| `dot_size_mismatch` | 네 점의 크기가 mm로 서로 맞지 않음 |
+| `aspect_mismatch` | 매트의 가로세로 비율이 다름 |
+| `click_used` | 수동에서 흰 점을 못 찾아 클릭한 위치를 씀 |
+
+**END: 끝.** 받으면 무조건 원래 화면으로 돌아갑니다.
+```json
+{"cmd":"MARKER","event":"END","session":7,"saved":true,"by":"game","reason":null}
+{"cmd":"MARKER","event":"END","session":7,"saved":false,"by":"engine","reason":"show_timeout"}
+```
+- `by`: `game`(게임이 보낸 명령), `user`(엔진 화면 버튼), `engine`(시간 초과·오류)
+- `reason`: `cancelled`, 시간 초과 이름(10-14), `camera_lost`, `processing_changed`(도중에 회전·렌즈·해상도·매트 설정을 바꿈)
+- 시작한 앱의 연결이 끊기면 엔진이 바로 취소합니다. 다시 접속했을 때는 처음부터 시작하세요.
+
 ---
 
 ## 12. 시뮬레이터 모드
@@ -698,7 +868,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | reason | 나오는 명령 | 뜻 | 할 일 |
 |---|---|---|---|
 | `bad_state` | 대부분 | 지금 상태에서 할 수 없음 (예: 추적 중 ALIGN, INIT 없이 ADD) | `STATUS`로 상태 확인 후 순서대로 |
-| `bad_type` | ALIGN, INIT, ADD | `type` 값이 틀림 | `REQ`/`BALL` 또는 생략 |
+| `bad_type` | ALIGN, INIT, ADD, MARKER | `type` 값이 틀림 | `REQ`/`BALL` 또는 생략 (MARKER는 10-14) |
 | `bad_option` | ALIGN, SIM_PUTT | 옵션 조합·값이 틀림 | `use_saved`는 true/false, `corners`와 함께 쓰지 않기 |
 | `bad_size` | ALIGN | 매트 크기 값이 이상함 | 크기를 빼고 보내기 |
 | `not_calibrated` | ALIGN(use_saved), INIT, SAVE | 쓸 수 있는 캘리브레이션이 없음 (처리 조건이 바뀐 경우 포함) | 엔진 화면에서 캘리브레이션 |
@@ -713,6 +883,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | `no_result` | GET_RESULT | 아직 결과 없음 | |
 | `unknown_profile` | PROFILE | 없는 프로필 key | `PROFILE`로 목록 확인 |
 | `not_sim`, `busy`, `bad_outcome`, `bad_hole` | SIM_* | 12절 | |
+| `busy`, `bad_markers`, `no_ui`, `no_session`, `not_owner`, `bad_session`, `bad_step` | ALIGN(MARKERS), MARKER | 마커 캘리브레이션 (2.8) | 10-14절 표 |
 
 ---
 
@@ -878,6 +1049,7 @@ Future<void> main() async {
 - [ ] 엔진 IP·포트를 앱 설정 화면에서 바꿀 수 있게 (하드코딩 금지)
 - [ ] 매트 크기·홀컵·시작 구역은 `HELLO`에서 받기 (앱에 저장한 예전 값 지우기)
 - [ ] `LAYOUT` `event:"CHANGED"`를 받으면 화면 다시 그리기 (2.7)
+- [ ] 마커 캘리브레이션(2.8)을 만들면 10-14절의 "게임이 꼭 지킬 것" 6가지 확인
 - [ ] `ALIGN`은 `use_saved:true`만 (예전 `corners`, `width_mm`/`height_mm` 보내지 않기)
 - [ ] `SET_ADDR` 보내지 않기 (보내려면 `HELLO.start_zone` 값 그대로)
 - [ ] `x`/`y`가 `null`인 경우 처리
@@ -914,6 +1086,7 @@ Future<void> main() async {
 | `명령 수신: ALIGN (id=1)` | 앱이 보낸 명령을 받음 (`STATUS`·`PING`은 너무 잦아서 남기지 않음). **앱이 무엇을 보내는지 여기서 확인** |
 | `명령 거절: ALIGN -> NG (bad_corners)` | 앱이 보낸 명령이 거절됨 (13절) |
 | `자동 흐름: 앱의 ALIGN이 끝나 바로 준비 상태(READY)로 갑니다` | 2.7: 앱의 ALIGN 뒤 자동 흐름 계속 |
+| `마커 캘리브레이션 시작 (자동, 세션 7)` / `마커 캘리브레이션 끝 (세션 7): ...` | 2.8: 시작과 끝난 이유. 그 사이에 켜 달라고 한 점, 찾은 점의 자세한 값이 남음. 앱이 끊겨서 끝났으면 `client_disconnected` |
 | `배치 바뀜 -> 앱에 LAYOUT 알림 (...)` | 2.7: 홀컵·시작 구역·캘리브레이션이 바뀌어 앱에 알림 |
 | `알 수 없는 명령: 'FOO'` / `JSON이 아닌 입력을 받음` | 앱이 형식이 틀린 메시지를 보냄 |
 | `상태 요약 - ... 접속 1대, 상태 READY ...` | 10초마다. 접속 수와 상태 |
@@ -936,6 +1109,7 @@ Future<void> main() async {
 | 엔진 41단계 (2.7 그대로) | `TRACK CANCEL`의 `reason`에 `FALSE_START`(가짜 출발) 추가 - 공이 그대로 있는데 다른 물체를 쫓던 추적은 `RESULT` 없이 취소 |
 | 2026-12-24 수정 (2.7 그대로) | `TRACK CANCEL`의 `reason`에 `SHORT_TRACK`(짧은 궤적) 추가, 포트를 못 열면 화면 모드도 종료 |
 | 2026-12-24 수정 2 (2.7 그대로) | 자동 흐름의 `TRACK START`는 공이 시작 구역 원 밖으로 나가 퍼팅으로 확정될 때 보냄. 원 안에서 조금 움직인 것은 `TRACK START`·`CANCEL` 모두 없음 |
+| **2.8** (2026-12-24) | 흰 점(마커) 캘리브레이션: `ALIGN` `type:"MARKERS"`, `MARKER` 명령·이벤트 (10-14, 11-11). `LAYOUT`·`HELLO`의 `calibration.corners`는 소수 모서리를 정수로 반올림해 보냄. 기존 `ALIGN`은 그대로 |
 
 ### 17-2. 초기 손그림 규격과의 대응
 | 손그림 (앱 → 엔진) | JSON | 손그림 (엔진 → 앱) | JSON |

@@ -54,7 +54,7 @@ class HelloBeforeCameraTests(LayoutTestCase):
             fresh.protocol_handler.on_client_connected("A")
             hello = sent[0]
             self.assertEqual(hello["cmd"], "HELLO")
-            self.assertEqual(hello["version"], "2.7")
+            self.assertEqual(hello["version"], "2.8")
             self.assertEqual(hello["holes"], EXPECTED_HOLES)
             self.assertEqual(hello["start_zone"]["x_mm"], 400.0)
         finally:

@@ -8,7 +8,7 @@
 계산한 모서리는 MarkerSession 안에만 있고, 엔진의 calibration은 _save()에서만 바꾼다. 진행 중에는
 Tracker를 잠가서(calibration_locked) 다른 버튼·명령이 캘리브레이션이나 시작점을 바꾸지 못하게 한다.
 
-쓰는 순서 (5단계의 통신이 이렇게 부른다):
+쓰는 순서 (src/protocol_handler.py가 이렇게 부른다):
     result = marker.start(...)        # 숫자 = 세션 번호, 글자 = 거절 이유
     (앱에 응답을 보낸 뒤) marker.flush()    # 모아 둔 SHOW/RESULT/END를 보낸다
     reason = marker.command(message, client)  # None = 됨, 글자 = 거절 이유
