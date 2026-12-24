@@ -330,22 +330,22 @@ class SimEngineFlowTest(SimEngineTestCase):
         self.assertEqual((launch["speed"], launch["angle"]), (result["launch_speed"], result["launch_angle"]))
 
     def test_outcomes_stop_lost_cancel(self):
-        """STOP / LOST는 RESULT의 reason으로, CANCEL은 TRACK CANCEL(RESULT 없음)로 나온다."""
+        """STOP / LOST는 RESULT의 reason으로, CANCEL은 (시작 구역 원 안에서만 움직였으므로) 아무 신호도 없다."""
         self.ask({"cmd": "SIM_PLACE"})
         self.wait_armed()
         for outcome, expected in (("STOP", ("RESULT", "STOP")), ("LOST", ("RESULT", "LOST")),
-                                  ("CANCEL", ("TRACK", "CANCEL"))):
+                                  ("CANCEL", None)):
             self.messages.clear()
             reply = self.ask({"cmd": "SIM_PUTT", "outcome": outcome})
             self.assertEqual(reply["result"], "OK", reply)
-            self.run_for(8.0, until=self.finished)
+            self.run_for(3.0 if expected is None else 8.0, until=self.finished)
             flow = self.events()
-            self.assertIn(expected, flow, f"{outcome}: {flow}")
             if outcome == "CANCEL":
-                self.assertNotIn("RESULT", [f[0] for f in flow])
+                self.assertEqual([f for f in flow if f[0] in ("TRACK", "RESULT", "INIT")], [])
                 # 자리 고쳐 놓기: 그 자리에서 다시 추적 대기
                 self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
             else:
+                self.assertIn(expected, flow, f"{outcome}: {flow}")
                 result = [m for m in self.messages if m["cmd"] == "RESULT"][-1]
                 self.assertIsNone(result["hole"])
                 self.ask({"cmd": "SIM_PLACE"})

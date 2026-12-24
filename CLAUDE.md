@@ -9,6 +9,8 @@
 - 이 PC(D:\golf_tracker): 코드 개발용. **카메라가 없다.** GitHub에서 clone해서 옮겨왔다 (2026-12-18).
   - 카메라 없이 확인하는 방법: 자동 테스트(`venv\Scripts\python.exe -m unittest discover -s tests`), 시뮬레이터 모드(`run_sim.bat`)
 - 현장 PC: 카메라가 설치되어 실제 비전엔진이 돌아가는 운영 환경.
+  - 현장 PC에는 소스 코드가 없고 exe만 있다. 개발 PC에서 빌드한 볼트래커.exe만 교체해서 배포한다.
+  - 현장의 config, data, logs 폴더는 덮어쓰지 않는다.
 - 작업 흐름 (앞으로도 이 방식으로 진행):
   1. 현장 PC에서 비전엔진을 실행한다.
   2. 현장 PC의 로그(`logs/engine.log`)를 이 PC의 `field_logs/` 폴더로 가져온다.

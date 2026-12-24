@@ -83,7 +83,8 @@
         "stop_duration": 1.0,
         "lost_duration": 2.0,
         "short_track_max_points": 4,
-        "short_track_min_distance_mm": 300
+        "short_track_min_distance_mm": 300,
+        "max_launch_speed_mm_s": 5500
     },
     "search": {
         "enabled": true,
@@ -119,6 +120,7 @@
         "min_putt_distance_mm": 100,
         "readdress_timeout": 1.5,
         "ball_gone_duration": 3.0,
+        "confirm_outside_zone": true,
         "save_results": true
     },
     "calibration": {

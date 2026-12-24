@@ -36,9 +36,9 @@ class FalseStartTests(EngineTestCase):
         self.arm_at()
         self.camera.ball = None  # 퍼터·몸이 공을 가림
         self.camera.decoys = [(440, 400)]
-        self.step(dt=0.1)
+        self.step(dt=0.14)
         self.camera.decoys = [(580, 400)]
-        self.step(dt=0.1)
+        self.step(dt=0.14)
         self.assertEqual(self.engine.tracker.state, TrackerState.TRACKING)
 
     def test_ball_still_at_start_cancels_tracking(self):

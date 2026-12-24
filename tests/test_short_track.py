@@ -3,7 +3,7 @@
 
 - 정지: 점 4개 이하면 버린다
 - 화면 이탈: 점 4개 이하이고 시작점에서 300mm 미만이면 버린다
-- 홀인: 점 4개 이하이고 출발 속도가 7000mm/s를 넘을 때만 버린다 (그 밖의 홀인은 살린다)
+- 홀인: 점 4개 이하이고 출발 속도가 5500mm/s를 넘을 때만 버린다 (그 밖의 홀인은 살린다)
 - 버린 뒤에도 자동 흐름이 멈추지 않고 다음 퍼팅을 정상으로 받는다
 - 화면 이탈 로그에 사라지기 직전 위치가 남는다
 (가짜 영상: 4500x2000mm 매트, 1mm ≈ 0.2px)
@@ -40,6 +40,8 @@ class AutoFlowAfterDiscardTests(AutoEngineTestCase):
 
     def setUp(self):
         super().setUp()
+        # 원을 작게(140mm) 써서 약 150mm 움직인 공도 '원 밖 = 퍼팅 확정'이 되게 한다 (짧은 궤적 규칙은 확정된 퍼팅에만 쓴다)
+        self.engine.auto.zone_radius_mm = 140
         self.register_zone()
         self.wait(1.2)
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
@@ -88,7 +90,9 @@ class AutoFlowAfterDiscardTests(AutoEngineTestCase):
         self.wait(2.0)
         self.assert_discarded()
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
-        self.assertEqual(self.engine.tracker.start_position, (START[0] + 30, START[1]))
+        # 검색 영역을 자르는 위치에 따라 1px 반올림 차이가 날 수 있다
+        self.assertAlmostEqual(self.engine.tracker.start_position[0], START[0] + 30, delta=1)
+        self.assertEqual(self.engine.tracker.start_position[1], START[1])
 
     def test_two_discards_in_a_row(self):
         for _ in range(2):
@@ -128,19 +132,16 @@ class FakeHoleTests(AutoEngineTestCase):
         self.wait(1.2)
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
         self.sent.clear()
-        # 공을 집어 가고, 매트에 놓인 서로 다른 공 두 개가 한 장씩 번갈아 보인다 -> '빠른 출발'로 착각
+        # 공을 집어 가고, 매트에 놓인 서로 다른 공 두 개가 한 장씩 번갈아 보인다 (예전에는 '빠른 출발'로 착각했다)
         self.camera.ball = None
         self.camera.decoys = [self.px(2693, 1235)]
         self.step(dt=0.339)
         self.camera.decoys = [self.px(2745, 753)]
-        with self.assertLogs("engine", level="INFO") as logs:
-            self.step(dt=0.058)
-            self.assertEqual(self.engine.tracker.state, TrackerState.TRACKING)
-            self.camera.decoys = []
-            self.wait(1.0)
-        text = "\n".join(logs.output)
-        self.assertIn("빠른 출발을 다시 찾음", text)
-        self.assertIn("짧은 궤적을 버림 (홀인) - 기록된 점 3개", text)
+        self.step(dt=0.058)
+        self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)  # 8363mm/s: 있을 수 없는 속도라 받아들이지 않는다
+        self.camera.decoys = []
+        self.wait(1.0)
+        self.assertEqual(self.events("TRACK"), [])
         self.assertEqual(self.events("RESULT"), [])
         self.assertEqual(self.engine.storage.list_results(), [])
         # 다음 퍼팅은 정상으로 준비된다
@@ -191,6 +192,15 @@ class DiscardRuleTests(EngineTestCase):
         self.wait(0.8)
         self.assertEqual(self.finished, [HOLE_REASON])
         self.assertEqual(self.results(), ["HOLE_IN"])
+
+    def test_too_fast_hole_with_three_points_is_discarded(self):
+        self.engine.add_manual_hole(*self.HOLE_MM)
+        self.roll([2250, 2550, 2850])  # 6000mm/s: 예전 기준(7000)은 통과, 새 기준(5500)은 넘는다
+        self.camera.ball = None
+        with self.assertLogs("engine", level="INFO") as logs:
+            self.wait(0.8)
+        self.assertTrue(any("짧은 궤적을 버림 (홀인) - 기록된 점 3개" in line for line in logs.output))
+        self.assertEqual(self.results(), [])
 
     def test_lost_far_from_start_is_kept_and_logged(self):
         self.roll([1000, 1200, 1400])  # 400mm 이동

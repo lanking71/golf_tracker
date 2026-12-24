@@ -7,7 +7,10 @@
     지금 상태              조건                                         자동 동작
     IDLE                   저장된 캘리브레이션이 유효                   바로 READY (캘리브레이션 버튼 생략)
     READY                  시작 구역 안에 공이 settle_duration초 가만히  시작점 등록 → ARMED
-    ARMED                  공이 arm_move_distance 이상 움직임           TRACKING (예전과 같음, src/tracker.py)
+    ARMED                  공이 arm_move_distance 이상 움직임           임시 추적 (밖에는 계속 ARMED로 보임)
+    임시 추적              원 밖 + min_putt_distance_mm 이상 움직임     TRACKING (퍼팅 확정)
+    임시 추적              확정 전에 멈춤 / 사라짐                      알림 없이 다시 ARMED
+                           (confirm_outside_zone이 False거나 시작 구역이 없으면 임시 추적 없이 바로 TRACKING)
     TRACKING → 정지        짧게(min_putt_distance_mm 미만) 움직이고      퍼팅 아님(자리 고쳐 놓기): 결과를 버리고
                            readdress_timeout초 안에 멈춤                 다시 ARMED (멈춘 곳이 시작 구역 밖이면 READY)
     TRACKING → 끝          정지 / 홀인 / 이탈                            FINISHED (예전과 같음) + 결과 자동 저장
@@ -50,6 +53,8 @@ DEFAULT_AUTO_SETTINGS = {
     "min_putt_distance_mm": 100,  # 이보다 짧게 움직이고 멈추면 퍼팅이 아니라 '자리 고쳐 놓기'
     "readdress_timeout": 1.5,  # 움직이기 시작해서 이 시간(초) 안에 멈춰야 '자리 고쳐 놓기'
     "ball_gone_duration": 3.0,  # 추적 대기 중 공이 이 시간(초) 넘게 안 보이면 대기를 푼다
+    # 공이 시작 구역 원 밖으로 나가고 min_putt_distance_mm 이상 움직여야 퍼팅으로 확정한다 (False면 움직이면 바로 추적 시작)
+    "confirm_outside_zone": True,
     "save_results": True,  # 자동 모드에서 결과를 DB에 자동 저장
 }
 
@@ -108,6 +113,7 @@ class AutoFlow:
         self.min_putt_distance_mm = float(merged["min_putt_distance_mm"])
         self.readdress_timeout = float(merged["readdress_timeout"])
         self.ball_gone_duration = float(merged["ball_gone_duration"])
+        self.confirm_outside_zone = bool(merged["confirm_outside_zone"])
         self.save_results = bool(merged["save_results"])
         self.reset()
 
@@ -131,6 +137,33 @@ class AutoFlow:
             if center is not None and _distance(ball_mm, center) <= self.zone_radius_mm + self.zone_margin_mm:
                 return True
         return False
+
+    def needs_confirmation(self, start_mm, zone_mm) -> bool:
+        """이 시작점에서 움직인 공을 바로 퍼팅으로 보지 않고 확정을 기다려야 하는지.
+
+        시작 구역이 없거나, 시작점이 시작 구역(가장자리 여유 포함) 밖이면 예전처럼 바로 추적을 시작한다.
+        """
+        return (
+            self.enabled
+            and self.confirm_outside_zone
+            and zone_mm is not None
+            and start_mm is not None
+            and self.in_zone(start_mm, zone_mm)
+        )
+
+    def left_zone(self, ball_mm, start_mm, zone_mm) -> bool:
+        """퍼팅으로 확정할 만큼 갔는지: 공 중심이 원 밖이고, 시작점에서 min_putt_distance_mm 이상 움직였다.
+
+        여기의 원은 가장자리 여유를 뺀 실제 원이다. 여유에 놓인 공은 처음부터 원 밖이지만,
+        두 번째 조건 때문에 조금 움직였다고 바로 확정되지는 않는다.
+        """
+        if _distance(ball_mm, start_mm) < self.min_putt_distance_mm:
+            return False
+        return zone_mm is None or _distance(ball_mm, zone_mm) > self.zone_radius_mm
+
+    def ball_gone_since(self, since: float | None) -> None:
+        """추적 대기로 돌아갈 때, 공이 이미 since부터 안 보였다고 알려 준다 ('공을 집어 감' 시간을 이어서 센다)."""
+        self._gone_since = since
 
     def eligible(self, ball_mm, zone_mm, start_mm, inside_mat: bool, holes_mm) -> bool:
         """이 위치에 놓인 공을 시작점으로 받아도 되는지."""
@@ -292,5 +325,6 @@ class AutoFlow:
             "min_putt_distance_mm": self.min_putt_distance_mm,
             "readdress_timeout": self.readdress_timeout,
             "ball_gone_duration": self.ball_gone_duration,
+            "confirm_outside_zone": self.confirm_outside_zone,
             "save_results": self.save_results,
         }

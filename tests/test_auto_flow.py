@@ -210,6 +210,8 @@ class AutoEngineTests(AutoEngineTestCase):
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)
 
     def test_readdress_cancels_without_result(self):
+        """'원 밖에서 확정'을 끄면 예전 방식(START 뒤 CANCEL) 그대로다. (켰을 때는 test_confirm_zone.py)"""
+        self.engine.auto.confirm_outside_zone = False
         self.arm()
         for x in (305, 310, 315):  # 15px = 약 70mm (< 100mm) 움직이고 멈춤
             self.step(ball=(x, 400))
@@ -256,6 +258,7 @@ class AutoEngineTests(AutoEngineTestCase):
         self.assertIsNone(tracker.finish_reason)
 
     def test_short_putt_ending_in_zone_does_not_rearm_by_itself(self):
+        self.engine.auto.confirm_outside_zone = False
         self.arm()
         self.putt(end=(340, 400), step_px=8)  # 40px = 약 180mm: 퍼팅이지만 시작 구역 안에서 멈춤 (점 6개)
         self.assertEqual(len(self.events("RESULT")), 1)

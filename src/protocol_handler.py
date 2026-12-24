@@ -232,7 +232,7 @@ class ProtocolHandler:
         reply({
             "cmd": "HELLO",
             "version": PROTOCOL_VERSION,
-            "state": self.tracker.state.name,
+            "state": self.tracker.shown_state.name,
             "calibrated": self.calibration.is_calibrated(),
             "camera": self._camera_text(),
             "profile": self._engine.profiles()[0],
@@ -583,7 +583,8 @@ class ProtocolHandler:
 
         detection은 매트 안에서 검출된 공(없으면 None)이다.
         """
-        state = self.tracker.state
+        # 임시 추적(아직 퍼팅으로 확정 안 됨) 중이면 움직이기 전 상태(ARMED)로 본다 -> 앱에 아무것도 보내지 않는다
+        state = self.tracker.shown_state
         state_changed = state != self._last_state
         self._last_state = state
 
@@ -718,14 +719,14 @@ class ProtocolHandler:
 
         status = {
             "cmd": "STATUS",
-            "state": self.tracker.state.name,
+            "state": self.tracker.shown_state.name,
             "calibrated": self.calibration.is_calibrated(),
             "camera": self._camera_text(),
             "x": position[0] if position else None,
             "y": position[1] if position else None,
             "t": None,
         }
-        if self.tracker.state == TrackerState.TRACKING:
+        if self.tracker.shown_state == TrackerState.TRACKING:
             t0 = self._track_t0 if self._track_t0 is not None else now
             status["t"] = round(now - t0, 3)
             status["speed"] = self._speed_mm_per_s(position, now)

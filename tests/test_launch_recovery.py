@@ -28,11 +28,11 @@ class LaunchRecoveryTests(EngineTestCase):
 
     def test_fast_ball_outside_start_area_starts_tracking(self):
         self.arm_at()
-        # 한 프레임 만에 140px(약 700mm) -> 시작점 검색 영역(약 120px) 밖. 다음 프레임 280px
-        self.step(ball=(440, 400), dt=0.1)
+        # 0.14초 만에 140px(약 700mm = 5000mm/s) -> 시작점 검색 영역(약 120px) 밖. 다음 프레임 280px
+        self.step(ball=(440, 400), dt=0.14)
         self.assertEqual(self.engine.tracker.state, TrackerState.ARMED)  # 첫 위치만으로는 아직 모름
         with self.assertLogs("engine", level="INFO") as logs:
-            self.step(ball=(580, 400), dt=0.1)
+            self.step(ball=(580, 400), dt=0.14)
         self.assertEqual(self.engine.tracker.state, TrackerState.TRACKING)
         self.assertTrue(any("빠른 출발을 다시 찾음" in line for line in logs.output))
         xs = [p.x for p in self.engine.tracker.trajectory]
@@ -40,6 +40,26 @@ class LaunchRecoveryTests(EngineTestCase):
         # 이어서 평소처럼 추적된다
         self.step(ball=(700, 400), dt=0.1)
         self.assertEqual(self.engine.tracker.trajectory[-1].x, 700)
+
+    def test_too_fast_pair_is_dropped_but_real_ball_is_still_found(self):
+        """5500mm/s보다 빠른 짝만 버린다. 같은 순간에 굴러가는 진짜 공은 그대로 찾는다."""
+        self.arm_at()
+        self.camera.decoys = [(480, 300)]  # 놓여 있던 다른 공 (한 장씩 번갈아 보임)
+        self.step(ball=(430, 400), dt=0.14)
+        self.camera.decoys = [(760, 180)]  # 앞의 것과 짝지으면 약 10000mm/s
+        self.step(ball=(560, 400), dt=0.14)
+        self.assertEqual(self.engine.tracker.state, TrackerState.TRACKING)
+        self.assertEqual([p.x for p in self.engine.tracker.trajectory], [300, 430, 560])
+
+    def test_speed_limit_comes_from_settings(self):
+        """약 7000mm/s: 기본(5500)에서는 버리고, 0(검사 끔)이면 예전처럼 받아들인다."""
+        for limit, expected in ((5500.0, TrackerState.ARMED), (0.0, TrackerState.TRACKING)):
+            self.engine.tracker.reset_trajectory()
+            self.arm_at()
+            self.engine.tracker.max_launch_speed_mm_s = limit
+            self.step(ball=(440, 400), dt=0.1)
+            self.step(ball=(580, 400), dt=0.1)
+            self.assertEqual(self.engine.tracker.state, expected, limit)
 
     def test_still_ball_elsewhere_is_not_a_putt(self):
         self.arm_at()

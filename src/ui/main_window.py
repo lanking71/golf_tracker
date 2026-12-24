@@ -725,7 +725,7 @@ class MainWindow(QMainWindow):
         if self._edit_mode == EDIT_ZONE:
             self._zone_edit_press(x, y)  # 37단계: 누른 자리로 시작 구역을 옮기고 끌기 시작
             return
-        if self.tracker.state != TrackerState.CALIBRATING:
+        if self.tracker.shown_state != TrackerState.CALIBRATING:
             return  # 37단계: 지정 모드가 아니면 클릭으로 아무것도 바뀌지 않는다 (실수로 옮겨지지 않게)
         if len(self.calibration.corners) == 4:
             scale = self.camera_label.display_scale() or 1.0
@@ -820,12 +820,12 @@ class MainWindow(QMainWindow):
         if not self.calibration.is_calibrated():
             self._show_temporary_status("캘리브레이션을 먼저 해 주세요 (위치는 매트 mm로 저장합니다)")
             return False
-        if self.tracker.state == TrackerState.CALIBRATING:
+        if self.tracker.shown_state == TrackerState.CALIBRATING:
             # 41단계: 4점이 저장된 캘리브레이션 중이면 캘리브레이션을 끝내고 이어서 지정 모드로 들어간다
             # (안내 띠가 '다음 단계'를 알려 줘도 눌리지 않아 막혀 있던 문제)
             self.engine.finish_calibration()
             self._after_calibration_edit()
-        if self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING, TrackerState.CALIBRATING):
+        if self.tracker.shown_state in (TrackerState.ARMED, TrackerState.TRACKING, TrackerState.CALIBRATING):
             self._show_temporary_status("퍼팅 준비·추적·캘리브레이션 중에는 할 수 없습니다")
             return False
         return True
@@ -1053,7 +1053,7 @@ class MainWindow(QMainWindow):
 
     def _sim_try_grab(self, x: int, y: int) -> bool:
         """시뮬레이터에서 가상 공 근처를 눌렀으면 '끌기'를 시작한다. 시작했으면 True."""
-        if self.simulator is None or self.tracker.state == TrackerState.CALIBRATING:
+        if self.simulator is None or self.tracker.shown_state == TrackerState.CALIBRATING:
             return False
         ball_mm = self.simulator.ball_mm()
         point_mm = self._view_point_to_mm(x, y)
@@ -1199,7 +1199,7 @@ class MainWindow(QMainWindow):
 
     def _update_calibration_guide(self) -> None:
         """캘리브레이션 안내 띠와 보조 버튼(확정/직접 지정/다시 지정)을 지금 상태에 맞게 보여준다."""
-        calibrating = self.tracker.state == TrackerState.CALIBRATING
+        calibrating = self.tracker.shown_state == TrackerState.CALIBRATING
         has_proposal = calibrating and self.engine.calibration_proposal is not None
         self._calibration_buttons["이 모서리로 확정"].setVisible(has_proposal)
         self._calibration_buttons["직접 지정"].setVisible(has_proposal)
@@ -1227,7 +1227,7 @@ class MainWindow(QMainWindow):
             # 25단계: 고정 물체 수집 중 안내 > 26단계: 자동 흐름 안내 순서로 보여준다.
             # 단, 추적 대기·추적 중에는 "준비 완료 - 퍼팅하세요" 같은 자동 흐름 안내가 더 중요하다.
             auto_text = self.engine.auto_guide_text()
-            busy = self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING)
+            busy = self.tracker.shown_state in (TrackerState.ARMED, TrackerState.TRACKING)
             if self.engine.static_scan_active and not (busy and auto_text):
                 text = STATIC_SCAN_GUIDE_TEXT
             else:
@@ -1288,7 +1288,7 @@ class MainWindow(QMainWindow):
         point = self._drag_point or self._hover_point
         frame = self._last_drawn_frame
         scale = self.camera_label.display_scale()
-        magnifier_on = self.tracker.state == TrackerState.CALIBRATING or self._pick_mode
+        magnifier_on = self.tracker.shown_state == TrackerState.CALIBRATING or self._pick_mode
         if not magnifier_on or point is None or frame is None or not scale:
             self.magnifier.hide()
             return
@@ -1370,13 +1370,13 @@ class MainWindow(QMainWindow):
         "상태: 추적 완료 (정지 감지)"처럼 사유도 함께 보여준다.
         CALIBRATING 상태면 몇 번째 모서리를 찍어야 하는지 안내한다.
         """
-        text = f"상태: {self.tracker.state.value}"
-        if self.tracker.state == TrackerState.FINISHED and self.tracker.finish_reason:
-            if self.tracker.finish_hole is not None:
-                text += f" ({self.tracker.finish_reason} - {self.tracker.finish_hole}번 컵)"
+        text = f"상태: {self.tracker.shown_state.value}"
+        if self.tracker.shown_state == TrackerState.FINISHED and self.tracker.shown_finish_reason:
+            if self.tracker.shown_finish_hole is not None:
+                text += f" ({self.tracker.shown_finish_reason} - {self.tracker.shown_finish_hole}번 컵)"
             else:
-                text += f" ({self.tracker.finish_reason})"
-        elif self.tracker.state == TrackerState.CALIBRATING:
+                text += f" ({self.tracker.shown_finish_reason})"
+        elif self.tracker.shown_state == TrackerState.CALIBRATING:
             count = len(self.calibration.corners)
             if count < 4:
                 text += f" ({count}/4 - {CORNER_NAMES[count]} 클릭)"
@@ -1389,7 +1389,7 @@ class MainWindow(QMainWindow):
         editing = self._edit_mode is not None
         # 41단계: 캘리브레이션 중이라도 4점이 저장됐으면(is_calibrated) 시작 구역·홀컵 지정을 누를 수 있다
         # (누르면 캘리브레이션을 끝내고 지정 모드로 들어간다 - _can_start_edit)
-        busy = self.tracker.state in (TrackerState.ARMED, TrackerState.TRACKING)
+        busy = self.tracker.shown_state in (TrackerState.ARMED, TrackerState.TRACKING)
         for name, button in self._buttons.items():
             if editing:
                 button.setEnabled(False)  # 37단계: 지정 모드 중에는 '적용'·'취소'만
@@ -1401,15 +1401,15 @@ class MainWindow(QMainWindow):
         if hasattr(self, "hole_edit_button"):
             self.hole_edit_button.setEnabled(not editing and self.calibration.is_calibrated() and not busy)
         if hasattr(self, "rotate_button"):
-            self.rotate_button.setEnabled(not editing and self.tracker.state not in (TrackerState.ARMED, TrackerState.TRACKING))
+            self.rotate_button.setEnabled(not editing and self.tracker.shown_state not in (TrackerState.ARMED, TrackerState.TRACKING))
 
     def _update_start_point_label(self) -> None:
         """등록된 시작점 좌표를 배지에 표시한다. 없으면 '-'."""
-        self.start_point_label.setText(f"시작점: {self._format_point(self.tracker.start_position)}")
+        self.start_point_label.setText(f"시작점: {self._format_point(self.tracker.shown_start_position)}")
 
     def _update_stop_point_label(self) -> None:
         """정지 판정으로 멈춘 좌표를 배지에 표시한다. 없으면 '-'."""
-        self.stop_point_label.setText(f"정지점: {self._format_point(self.tracker.stop_position)}")
+        self.stop_point_label.setText(f"정지점: {self._format_point(self.tracker.shown_stop_position)}")
 
     def _format_point(self, pixel_point: tuple | None) -> str:
         """좌표 배지에 표시할 문자열을 만든다.
@@ -1787,7 +1787,7 @@ class MainWindow(QMainWindow):
         여러 장을 평균 내면 잡티가 사라져 모서리·컵이 또렷해진다 (움직이는 사람은 흐릿하게 남는다).
         화면 표시만 바꾸고 엔진(공 검출)은 그대로 원본을 쓴다. 그 밖의 때는 원본을 그대로 돌려준다.
         """
-        wants = self.tracker.state == TrackerState.CALIBRATING or self._edit_mode is not None
+        wants = self.tracker.shown_state == TrackerState.CALIBRATING or self._edit_mode is not None
         if not wants:
             self._clean_acc = None
             return frame
@@ -1822,7 +1822,7 @@ class MainWindow(QMainWindow):
             if self.engine.auto.enabled or self._edit_mode == EDIT_ZONE:
                 # 26단계: 자동 모드면 시작 구역을 얇은 원으로 항상 그린다 (37단계: 지정 모드면 빨강)
                 self._draw_start_zone(frame)
-            if self.tracker.state != TrackerState.CALIBRATING:
+            if self.tracker.shown_state != TrackerState.CALIBRATING:
                 # 31단계: 홀컵(H1~)은 디버그 표시가 아니어도 항상 그린다 (직접 지정한 홀컵 확인용)
                 def frame_radius(center_mm, radius_mm, hole):
                     if radius_mm is None:
@@ -1833,10 +1833,10 @@ class MainWindow(QMainWindow):
 
                 self._draw_hole_markers(frame, self._mm_to_frame, frame_radius)
 
-        if self._show_trajectory and self.tracker.state != TrackerState.CALIBRATING:
+        if self._show_trajectory and self.tracker.shown_state != TrackerState.CALIBRATING:
             # 27단계: 궤적을 카메라 화면 위에 픽셀 좌표 그대로 그린다. 시작점은 아래 _draw_start_point가 그린다.
-            points = [(p.x, p.y) for p in self.tracker.trajectory]
-            stop = self.tracker.stop_position
+            points = [(p.x, p.y) for p in self.tracker.shown_trajectory]
+            stop = self.tracker.shown_stop_position
             # 42단계: 홀인이면 정지 위치(= 컵 중심)까지 선을 잇고 컵을 강조한다
             hole_point = stop if self._holed_cup() is not None else None
             self._paint_trajectory(frame, points, None, stop, hole_point)
@@ -1853,14 +1853,14 @@ class MainWindow(QMainWindow):
             # 공은 보이지만 매트 밖이라 무시된 검출은 경고색으로 표시한다.
             self._draw_outside_mat_detection(frame, result.raw_detection)
 
-        if self.tracker.start_position is not None:
-            self._draw_start_point(frame, self.tracker.start_position)
+        if self.tracker.shown_start_position is not None:
+            self._draw_start_point(frame, self.tracker.shown_start_position)
 
         if self._sim_aim is not None:
             # 28단계: 마우스로 가상 공을 끄는 중 (방향선·세기)
             self._draw_sim_aim(frame, lambda mm: self.calibration.real_to_pixel(*mm))
 
-        if self.tracker.state == TrackerState.CALIBRATING:
+        if self.tracker.shown_state == TrackerState.CALIBRATING:
             if self.engine.calibration_proposal is not None:
                 self._draw_proposal(frame, self.engine.calibration_proposal)
             self._draw_calibration_corners(frame, corners)
@@ -1906,10 +1906,10 @@ class MainWindow(QMainWindow):
                 mm = calibration.pixel_to_real(*point)
                 return to_view(mm) if mm is not None else None
 
-            points = [pixel_to_view((p.x, p.y)) for p in self.tracker.trajectory]
+            points = [pixel_to_view((p.x, p.y)) for p in self.tracker.shown_trajectory]
             if all(point is not None for point in points):
-                start = pixel_to_view(self.tracker.start_position) if self.tracker.start_position else None
-                stop = pixel_to_view(self.tracker.stop_position) if self.tracker.stop_position else None
+                start = pixel_to_view(self.tracker.shown_start_position) if self.tracker.shown_start_position else None
+                stop = pixel_to_view(self.tracker.shown_stop_position) if self.tracker.shown_stop_position else None
                 hole_point = stop if self._holed_cup() is not None else None  # 42단계: 홀인이면 컵 중심까지
                 self._paint_trajectory(view, points, start, stop, hole_point)
 
@@ -1933,7 +1933,7 @@ class MainWindow(QMainWindow):
         """
         if self._view_mode != VIEW_MAT or not self.calibration.is_calibrated():
             return VIEW_CAMERA
-        if self.tracker.state == TrackerState.CALIBRATING or self._pick_mode or self._preview_hsv is not None:
+        if self.tracker.shown_state == TrackerState.CALIBRATING or self._pick_mode or self._preview_hsv is not None:
             return VIEW_CAMERA
         return VIEW_MAT
 
@@ -2283,7 +2283,7 @@ class MainWindow(QMainWindow):
         if hole_point is not None and points:
             self._draw_polyline(canvas, [points[-1], hole_point])
 
-        if points and self.tracker.state == TrackerState.TRACKING:
+        if points and self.tracker.shown_state == TrackerState.TRACKING:
             cv2.circle(canvas, points[-1], TRAJECTORY_CURRENT_RADIUS, TRAJECTORY_CURRENT_COLOR_BGR, -1)
 
         if stop_point is not None and hole_point is None:
@@ -2291,9 +2291,9 @@ class MainWindow(QMainWindow):
 
     def _holed_cup(self) -> int | None:
         """42단계: 방금 끝난 퍼팅이 홀인이면 그 컵 번호 (화면에 강조할 컵). 추적 중이면 None."""
-        if self.tracker.state == TrackerState.TRACKING:
+        if self.tracker.shown_state == TrackerState.TRACKING:
             return None
-        return self.tracker.finish_hole
+        return self.tracker.shown_finish_hole
 
     def _draw_trajectory_segments(self, canvas, points: list) -> None:
         """points(캔버스 좌표계, 픽셀 그대로거나 mm 변환됨)를 선으로 잇는다.
@@ -2309,7 +2309,7 @@ class MainWindow(QMainWindow):
         if len(points) < 2:
             return
 
-        px_trajectory = self.tracker.trajectory
+        px_trajectory = self.tracker.shown_trajectory
 
         segment = [points[0]]
         for i in range(1, len(points)):
@@ -2343,7 +2343,7 @@ class MainWindow(QMainWindow):
         cm·cm/초 단위로 실제 수치를 보여준다. 캘리브레이션이 안 됐으면
         px 대신 "캘리브레이션 후 표시됩니다" 안내로 대신한다.
         """
-        if self.tracker.state != TrackerState.FINISHED:
+        if self.tracker.shown_state != TrackerState.FINISHED:
             self.stats_label.setText(STATS_PLACEHOLDER_TEXT)
             return
 
@@ -2359,9 +2359,9 @@ class MainWindow(QMainWindow):
         stats = current[0]
 
         # 25단계: 종료 사유 (홀인이면 컵 번호)
-        reason = self.tracker.finish_reason or "-"
-        if self.tracker.finish_hole is not None:
-            reason += f" ({self.tracker.finish_hole}번 컵)"
+        reason = self.tracker.shown_finish_reason or "-"
+        if self.tracker.shown_finish_hole is not None:
+            reason += f" ({self.tracker.shown_finish_hole}번 컵)"
 
         # mm -> cm
         self.stats_label.setText(

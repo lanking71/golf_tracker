@@ -308,9 +308,11 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 |---|---|---|---|
 | 켜짐 | 저장된 캘리브레이션이 맞음 | 바로 `READY` | `STATUS(READY)` |
 | `READY` | 공을 **시작 구역 원 안**에 놓고 0.5초 가만히 | 시작점 등록 → `ARMED` | `INIT` `{"event":"AUTO","x":..,"y":..}` → `STATUS(ARMED)` |
-| `READY` | 준비(0.5초) 전에 바로 침 | 그 자리부터 추적 | `TRACK START` → … (`INIT` 없음) |
-| `ARMED` | 공이 움직임 | `TRACKING` | `TRACK START` → `STATUS(TRACKING)` … → `TRACK LAUNCH` … |
-| `TRACKING` | 100mm 안 움직이고 1.5초 안에 멈춤 (퍼터로 공 자리 고치기) | 취소, 다시 `ARMED` | `TRACK` `{"event":"CANCEL","reason":"READDRESS"}` (**`RESULT` 없음**) |
+| `READY` | 준비(0.5초) 전에 바로 침 | 그 자리부터 추적, 원 밖으로 나가면 퍼팅 확정 | `INIT` AUTO → `TRACK START` → … |
+| `ARMED` | 공이 움직였지만 아직 **시작 구역 원 안** | 임시 추적 (안에서만 기록) | **아무것도 없음** (`STATUS`는 계속 `ARMED`) |
+| `ARMED` | 공이 **원 밖으로 나가고** 시작점에서 100mm 이상 움직임 | 퍼팅 확정 → `TRACKING` | `TRACK START` → `STATUS(TRACKING)` … → `TRACK LAUNCH` … |
+| `ARMED` | 확정 전에 멈춤 (공 자리 고치기, 퍼터로 건드림) | 멈춘 자리를 새 시작점으로 다시 `ARMED` | **아무것도 없음** (새 시작점도 알리지 않음. `RESULT.start`에는 정확한 값) |
+| `TRACKING` | (`confirm_outside_zone`을 끈 경우만) 100mm 안 움직이고 1.5초 안에 멈춤 (퍼터로 공 자리 고치기) | 취소, 다시 `ARMED` | `TRACK` `{"event":"CANCEL","reason":"READDRESS"}` (**`RESULT` 없음**) |
 | `TRACKING` | 추적 시작 뒤 1.5초 안에 **공이 시작점에 그대로 보임** (퍼터·발 등 다른 물체를 쫓았음, 엔진 41단계) | 취소, 같은 자리에서 다시 `ARMED` | `TRACK` `{"event":"CANCEL","reason":"FALSE_START"}` (**`RESULT` 없음**) |
 | `TRACKING` | 점 4개 이하로 끝난 믿을 수 없는 추적 (11-6절) | 취소, `READY` | `TRACK` `{"event":"CANCEL","reason":"SHORT_TRACK"}` (**`RESULT` 없음**) |
 | `TRACKING` | 멈춤 / 홀인 / 매트 밖 | `FINISHED` + 엔진 DB에 자동 저장 | `STATUS(FINISHED)` → `RESULT` |
@@ -322,6 +324,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
   원 밖에 놓아 둔 다른 공들은 검출하지 않으므로 `STATUS`의 `x`/`y`는 `null`입니다 (정상).
 - **시작 구역이 없으면 아무 공도 찾지 않습니다.** 엔진 화면에서 "시작 위치 등록"을 하세요.
 - 시작 구역 = `SET_ADDR`로 보낸 위치가 있으면 **그것**, 없으면 엔진에 저장된 `start_zone`. (1-2절 주의)
+- 퍼팅 확정에 쓰는 원은 **여유 50mm를 뺀 실제 원**(반경 `auto.start_zone_radius_mm`)입니다. 한 번 확정된 퍼팅은 경사 때문에 원 안으로 돌아와도 `RESULT`가 옵니다.
 - 추적이 시작된 뒤에는 굴러가는 공을 따라 매트 전체를 봅니다.
 
 자동 흐름 중에도 앱이 `INIT`/`ADD`/`ABORT`/`RESET`을 보내면 예전과 똑같이 처리하고, 그 상태에서 자동 흐름이 이어집니다.
@@ -560,13 +563,16 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 ```json
 {"cmd":"TRACK","event":"START","ts":1764563512345}
 ```
-- 공이 움직이기 시작한 순간 1번. `ts`는 공이 마지막으로 가만히 있던 프레임의 시각.
+- 퍼팅 1번에 1번. `ts`는 공이 마지막으로 가만히 있던 프레임의 시각.
+- 자동 흐름에서는 공이 **시작 구역 원 밖으로 나가고 시작점에서 100mm 이상 움직였을 때** 보냅니다. 그래서 실제 출발보다 조금 늦게 옵니다
+  (원 반경 150mm 가운데에서 치면 초속 2m는 약 0.08초, 초속 0.5m는 0.3초 이상). `ts`는 늦게 와도 **실제로 움직이기 시작한 시각**입니다.
+- 시작 구역이 없거나, 자동 흐름 또는 `auto.confirm_outside_zone`을 끄면 예전처럼 움직이자마자 보냅니다.
 
 ### 11-5. TRACK LAUNCH: 출발 속도·방향
 ```json
 {"cmd":"TRACK","event":"LAUNCH","speed":1520.3,"angle":1.8}
 ```
-- 출발 후 약 0.12초 동안의 점으로 계산해 **1번** 보냅니다 (보통 `TRACK START` 0.13~0.15초 뒤).
+- 출발 후 약 0.12초 동안의 점으로 계산해 **1번** 보냅니다 (보통 출발 0.13~0.15초 뒤. 그때 아직 원 안이면 `TRACK START` 바로 뒤).
 - 게임이 실제 매트보다 긴 가상 그린을 쓸 때, 이 값으로 바로 물리 계산을 시작할 수 있습니다.
 - 아주 짧게 굴러 0.12초 전에 끝나면 `RESULT` 바로 앞에 보냅니다. 점이 모자라면 보내지 않습니다.
 - **`LAUNCH` 뒤에 `TRACK CANCEL`이 올 수 있습니다. 점수는 반드시 `RESULT`로 매기세요.**
@@ -575,7 +581,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 ```json
 {"cmd":"TRACK","event":"CANCEL","reason":"READDRESS"}
 ```
-- 퍼터로 공 자리를 살짝 고친 것. 이 추적의 `RESULT`는 오지 않습니다. 게임은 진행 중 표시를 지우면 됩니다.
+- 퍼터로 공 자리를 살짝 고친 것 (`auto.confirm_outside_zone`을 끈 경우에만 옵니다. 켜져 있으면 `TRACK START`부터 보내지 않습니다). 이 추적의 `RESULT`는 오지 않습니다. 게임은 진행 중 표시를 지우면 됩니다.
 
 ```json
 {"cmd":"TRACK","event":"CANCEL","reason":"FALSE_START"}
@@ -662,7 +668,7 @@ RESET: READY / ARMED / TRACKING / FINISHED → READY (시작점·궤적을 지�
 | 필드 | 뜻 |
 |---|---|
 | `speed`, `angle` | 출발 속도(mm/초)·방향(도)을 직접 지정 (`outcome`이 없으면 둘 다 필요) |
-| `outcome` | 결과를 지정하면 엔진이 속도·방향을 계산: `HOLE_IN` / `STOP` / `LOST` / `CANCEL` |
+| `outcome` | 결과를 지정하면 엔진이 속도·방향을 계산: `HOLE_IN` / `STOP` / `LOST` / `CANCEL`(30~60mm만 움직임. 원 안이라 아무 신호도 오지 않음) |
 | `hole` | `HOLE_IN`일 때 컵 번호 (없으면 무작위) |
 | `occlude` | `true`면 굴러가는 중 잠깐 공이 안 보임 (`x`/`y` `null` 시험) |
 | `camera_drop` | `true`면 굴러가는 중 `CAMERA LOST` → `OK` 흉내 |
@@ -929,6 +935,7 @@ Future<void> main() async {
 | **2.7** (엔진 40단계) | `LAYOUT` 명령·`LAYOUT CHANGED` 알림, `HELLO.calibration`(캘리브레이션 좌표), `HELLO.holes`가 엔진 켠 직후에도 들어 있음, 자동 흐름에서 `ALIGN` 뒤 바로 `READY`(버그 수정) |
 | 엔진 41단계 (2.7 그대로) | `TRACK CANCEL`의 `reason`에 `FALSE_START`(가짜 출발) 추가 - 공이 그대로 있는데 다른 물체를 쫓던 추적은 `RESULT` 없이 취소 |
 | 2026-12-24 수정 (2.7 그대로) | `TRACK CANCEL`의 `reason`에 `SHORT_TRACK`(짧은 궤적) 추가, 포트를 못 열면 화면 모드도 종료 |
+| 2026-12-24 수정 2 (2.7 그대로) | 자동 흐름의 `TRACK START`는 공이 시작 구역 원 밖으로 나가 퍼팅으로 확정될 때 보냄. 원 안에서 조금 움직인 것은 `TRACK START`·`CANCEL` 모두 없음 |
 
 ### 17-2. 초기 손그림 규격과의 대응
 | 손그림 (앱 → 엔진) | JSON | 손그림 (엔진 → 앱) | JSON |

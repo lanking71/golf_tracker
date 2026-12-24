@@ -117,6 +117,9 @@ class TrajectoryPoint:
 # 짧은 궤적 거르기 (현장 로그 2026-12-24: 점 2~4개짜리 결과 35건이 저장·전송됨)
 DEFAULT_SHORT_TRACK_MAX_POINTS = 4  # 점이 이 개수 이하면 '짧은 궤적' (0이면 거르지 않음)
 DEFAULT_SHORT_TRACK_MIN_DISTANCE_MM = 300.0  # 짧은 궤적의 화면 이탈은 시작점에서 이만큼 갔어야 결과로 본다
+# 이보다 빠른 퍼팅은 없다고 보는 출발 속도(mm/s). 빠른 출발 찾기의 후보 검사와 짧은 홀인 거르기에 쓴다 (0이면 끔).
+# 현장 로그(2026-12-19~23): 점 10개 이상인 퍼팅 1006건의 최고는 4211mm/s, 가짜로 보이는 기록은 5685~13121mm/s
+DEFAULT_MAX_LAUNCH_SPEED_MM_S = 5500.0
 
 
 def _number_setting(settings: dict, key: str, default: float) -> float:
@@ -209,6 +212,9 @@ class Tracker:
         self.short_track_min_distance_mm = _number_setting(
             loaded, "short_track_min_distance_mm", DEFAULT_SHORT_TRACK_MIN_DISTANCE_MM
         )
+        self.max_launch_speed_mm_s = _number_setting(
+            loaded, "max_launch_speed_mm_s", DEFAULT_MAX_LAUNCH_SPEED_MM_S
+        )
         self._arm_move_distance = loaded.get("arm_move_distance", DEFAULT_ARM_MOVE_DISTANCE)
         # 25단계: mm 기준 이동 거리 (캘리브레이션이 있을 때 위의 px 값 대신 쓴다).
         # 설정에 null을 넣으면 mm 기준을 쓰지 않고 px 값만 쓴다.
@@ -224,6 +230,16 @@ class Tracker:
         # - 시작점이 없을 때(궤적 초기화 직후) 대신 기준으로 삼는 '처음 본 공 위치'
         self._armed_still_time: float | None = None
         self._arm_reference: tuple[int, int] | None = None
+        # 임시 추적: 공이 움직였지만 아직 퍼팅으로 확정하지 않은 상태. 안에서는 TRACKING과 똑같이 공을 따라가고,
+        # 앱·화면에는 shown_... 속성으로 '움직이기 전 모습'을 보여준다 (엔진의 _step_provisional 참고).
+        self.provisional = False
+        # 임시 추적을 거쳐 퍼팅으로 확정된 추적인지
+        self.confirmed = False
+        self._provisional_state = TrackerState.ARMED  # 임시 추적 직전의 상태 (밖에 보여줄 상태)
+        self._provisional_start: tuple[int, int] | None = None  # 임시 추적 직전의 시작점
+        # 추적을 시작하기 직전의 (궤적, 정지점, 종료 사유, 홀 번호) = 이전 퍼팅의 결과
+        self._held_attempt: tuple = ([], None, None, None)
+
         # 추적이 시작된(ARMED -> TRACKING) 시각. 아직 시작 전이면 None.
         self.tracking_started_at: float | None = None
 
@@ -272,6 +288,101 @@ class Tracker:
     def max_jump_threshold(self, point) -> float:
         """이 거리(px) 이상 떨어지면 오검출 의심 (궤적 패널이 선을 끊는 기준이기도 하다)."""
         return self._distance_px(point, self.max_jump_distance, self._max_jump_distance_mm)
+
+    # ------------------------------------------------------------------
+    # 임시 추적 (시작 구역 원 안에서 조금 움직인 공을 퍼팅으로 보지 않기)
+    # ------------------------------------------------------------------
+    @property
+    def shown_state(self) -> TrackerState:
+        """앱·화면에 보여줄 상태. 임시 추적 중이면 움직이기 전 상태(보통 ARMED)."""
+        return self._provisional_state if self.provisional else self.state
+
+    @property
+    def shown_start_position(self):
+        """화면에 보여줄 시작점."""
+        return self._provisional_start if self.provisional else self.start_position
+
+    @property
+    def shown_trajectory(self) -> list[TrajectoryPoint]:
+        """화면에 보여줄 궤적. 임시 추적 중이면 이전 퍼팅의 궤적."""
+        return self._held_attempt[0] if self.provisional else self.trajectory
+
+    @property
+    def shown_stop_position(self):
+        """화면에 보여줄 정지점."""
+        return self._held_attempt[1] if self.provisional else self.stop_position
+
+    @property
+    def shown_finish_reason(self):
+        """화면에 보여줄 종료 사유."""
+        return self._held_attempt[2] if self.provisional else self.finish_reason
+
+    @property
+    def shown_finish_hole(self):
+        """화면에 보여줄 홀 번호."""
+        return self._held_attempt[3] if self.provisional else self.finish_hole
+
+    def hold_provisional(self, visible_state: TrackerState, visible_start) -> None:
+        """방금 시작한 추적을 임시 추적으로 바꾼다. visible_...: 확정될 때까지 밖에 보여줄 상태와 시작점."""
+        if self.state == TrackerState.TRACKING:
+            self.provisional = True
+            self._provisional_state = visible_state
+            self._provisional_start = visible_start
+
+    def confirm_provisional(self) -> None:
+        """임시 추적을 퍼팅으로 확정한다. 궤적과 출발 시각은 처음 움직인 순간 것을 그대로 쓴다."""
+        self.provisional = False
+        self.confirmed = True
+
+    def end_provisional(self, new_start=None) -> None:
+        """퍼팅이 아니었다: 임시 궤적을 버리고 움직이기 전 상태로 되돌린다.
+
+        new_start: 추적 대기(ARMED)로 돌아갈 때 쓸 새 시작점. 없으면 원래 시작점.
+        """
+        if not self.provisional:
+            return
+        self.state = self._provisional_state
+        self.start_position = self._provisional_start
+        if new_start is not None and self.state == TrackerState.ARMED:
+            self.start_position = (int(new_start[0]), int(new_start[1]))
+        self._restore_held_attempt()
+        self._clear_attempt(keep_previous=True)
+
+    def _restore_held_attempt(self) -> None:
+        self.trajectory, self.stop_position, self.finish_reason, self.finish_hole = self._held_attempt
+
+    def resume_from(self, points) -> None:
+        """추적을 막 시작했는데 공을 놓쳤을 때, 다시 찾은 위치들 [(x, y, 시각), ...]로 추적을 이어 간다.
+
+        출발 위치는 그대로 두고, 이미 기록한 점은 '출발 위치와 새 위치 사이'에 있는 것만 남긴다
+        (놓치기 직전에 퍼터 등을 잘못 기록했을 수 있다).
+        """
+        first = self.trajectory[0]
+        px, py, _ = points[0]
+        reach = ((px - first.x) ** 2 + (py - first.y) ** 2) ** 0.5
+        kept = []
+        for p in self.trajectory[1:]:
+            dx, dy = p.x - first.x, p.y - first.y
+            distance = (dx * dx + dy * dy) ** 0.5
+            along = (dx * (px - first.x) + dy * (py - first.y)) / reach if reach else 0.0
+            if 0 < distance < reach and along >= 0.95 * distance:
+                kept.append(p)
+        self.trajectory = [first, *kept, *(TrajectoryPoint(x=x, y=y, timestamp=t) for x, y, t in points)]
+        self._follow_last_point()
+
+    def _follow_last_point(self) -> None:
+        """궤적의 마지막 점을 '방금 본 공 위치'로 삼고 정지·이탈 타이머를 새로 시작한다."""
+        before, last = self.trajectory[-2], self.trajectory[-1]
+        self._stop_since = None
+        self._lost_since = None
+        self._lost_hole = None
+        self._consecutive_jump_count = 0
+        self._last_seen_position = (last.x, last.y)
+        self._last_raw_position = (last.x, last.y)
+        self._last_raw_time = last.timestamp
+        dt = last.timestamp - before.timestamp
+        if dt > 0:
+            self.last_velocity_px = ((last.x - before.x) / dt, (last.y - before.y) / dt)
 
     def is_short_track(self) -> bool:
         """기록된 점이 short_track_max_points개 이하인지 (0이면 이 기능을 끈 것이라 항상 False)."""
@@ -349,6 +460,8 @@ class Tracker:
             self.stop_position = None
             self.finish_reason = None
             self.finish_hole = None
+        self.provisional = False
+        self.confirmed = False
         self.stop_started_at = None
         self.tracking_started_at = None
         self._lost_hole = None
@@ -545,26 +658,19 @@ class Tracker:
         if not self._transition("begin_tracking", TrackerState.TRACKING):
             return False
         self.tracking_started_at = started_at
+        # 이전 퍼팅의 결과를 따로 둔다 (임시 추적으로 바뀌면 화면에 계속 보여주고, 취소되면 되돌린다)
+        self._held_attempt = (self.trajectory, self.stop_position, self.finish_reason, self.finish_hole)
+        self.provisional = False
+        self.confirmed = False
         self.stop_position = None
         self.finish_reason = None
         self.finish_hole = None
-        self._stop_since = None
-        self._lost_since = None
-        self._lost_hole = None
-        self._consecutive_jump_count = 0
         # 궤적은 '출발 위치(가만히 있던 마지막 시각)'와 '지금 위치' 두 점으로 시작한다.
         # (이번 프레임의 add_trajectory_point는 ARMED였을 때 불려서 기록되지 않았으므로
         # 여기서 직접 넣는다.)
         self.trajectory = [TrajectoryPoint(x=reference[0], y=reference[1], timestamp=started_at)]
         self.trajectory += [TrajectoryPoint(x=px, y=py, timestamp=t) for px, py, t in points]
-        last_x, last_y, last_t = points[-1]
-        self._last_seen_position = (last_x, last_y)
-        self._last_raw_position = (last_x, last_y)
-        self._last_raw_time = last_t
-        before = self.trajectory[-2]
-        if last_t > before.timestamp:
-            dt = last_t - before.timestamp
-            self.last_velocity_px = ((last_x - before.x) / dt, (last_y - before.y) / dt)
+        self._follow_last_point()
         return True
 
     @property
@@ -625,7 +731,13 @@ class Tracker:
 
     def stop_tracking(self) -> bool:
         """'추적 중지' 버튼 / 앱의 ABORT: 대기(ARMED)나 추적(TRACKING)을 수동으로 중지하고 READY로 되돌아간다."""
-        return self._transition("stop_tracking", TrackerState.READY)
+        if not self._transition("stop_tracking", TrackerState.READY):
+            return False
+        if self.provisional:
+            # 확정 전의 움직임은 없던 일이므로 이전 퍼팅의 결과를 되돌려 놓는다
+            self._restore_held_attempt()
+            self.provisional = False
+        return True
 
     def finish_tracking(self) -> bool:
         """공이 멈추거나 화면을 벗어났을 때 호출해서 추적을 정상 종료한다.

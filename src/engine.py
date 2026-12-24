@@ -123,7 +123,10 @@ DEFAULT_HOLE_SETTINGS = {
 MIN_ZONE_RADIUS_MM = 30.0
 # 33단계: 빠른 퍼팅 출발 놓침 보완 (_try_launch_recovery 설명 참고)
 LAUNCH_SEARCH_WINDOW_S = 0.4  # 추적 대기 중 공이 사라진 뒤 이 시간(초) 동안만 넓게 찾는다
-LAUNCH_MAX_SPEED_MM_S = 7000.0  # 이 속도보다 빠른 퍼팅은 없다고 본다 (찾을 범위 = 이 속도 x 지난 시간)
+# 찾을 범위 = 이 속도 x 지난 시간. (찾은 후보가 너무 빠른지는 tracking.max_launch_speed_mm_s로 따로 검사한다)
+LAUNCH_MAX_SPEED_MM_S = 7000.0
+# 추적을 막 시작했는데(점이 이 개수 이하) 공을 놓치면 빠른 출발 찾기를 한 번 더 한다 (_recover_started_putt)
+RECOVER_MAX_POINTS = 3
 # 두 프레임 사이에 '이 속도 x 프레임 간격'(최소 LAUNCH_MIN_STEP_MM)만큼은 움직여야 '굴러가는 공'
 # (가만히 놓인 다른 공은 검출 좌표가 2~5mm 흔들릴 뿐이다). 34단계: 15mm 고정 -> 속도 기준 (느린 퍼팅도 잡게)
 LAUNCH_MIN_SPEED_MM_S = 400.0
@@ -162,6 +165,10 @@ FALSE_START_FRAMES = 3  # 이만큼 연속한 프레임에서 시작점의 공�
 # 추적 중인 공이 '추적 시작 거리 x 이 값' 안(= 시작점 바로 그 자리)에서 FALSE_START_FRAMES번 보이면 가짜 출발이다.
 # 진짜 퍼팅한 공은 시작점을 떠난 뒤 그 자리로 되돌아오지 않는다.
 FALSE_START_HOME_RATIO = 0.5
+# 원 밖으로 나가 확정된 퍼팅은 경사 때문에 시작점으로 굴러 돌아올 수 있다. 직전 위치에서 '이 거리 + 이 속도 x 지난 시간'
+# 넘게 건너뛰어 시작점에 나타났을 때만 (굴러온 것이 아니라) 원래 거기 있던 다른 공으로 본다.
+HOME_JUMP_MM = 80.0
+HOME_JUMP_SPEED_MM_S = 500.0
 # 31단계: 직접 지정한 홀컵 근처(컵 반경 x 이 값 안)에 있는 자동 고정 물체는 그 컵을 색으로 찾은 것으로 본다
 MANUAL_HOLE_MATCH_RATIO = 1.5
 # 컵에 붙은 공으로 판단하려면 홀인 확인 중 이 횟수(프레임) 이상 그렇게 보여야 한다 (한 프레임 잡음 무시)
@@ -592,7 +599,7 @@ class VisionEngine(QObject):
                 self._armed_seen_at = now
                 self._launch_prev = None
             # TRACKING 상태일 때만 실제로 기록된다 (Tracker가 알아서 상태를 확인한다).
-            if self.tracker.add_trajectory_point(detection.x, detection.y, now):
+            if self.tracker.add_trajectory_point(detection.x, detection.y, now) and not self.tracker.provisional:
                 self.trajectory_updated.emit()
             finish_reason = self.tracker.update_detection(detection.x, detection.y, now)
         else:
@@ -609,7 +616,18 @@ class VisionEngine(QObject):
             # 43단계: 컵 안에서 멈춘 공(컵 안이 보이는 경우) -> 정지가 아니라 홀인
             finish_reason = HOLE_REASON
 
-        if (
+        if was_armed and self.tracker.state == TrackerState.TRACKING and self._needs_confirmation():
+            # 시작 구역에서 공이 움직이기 시작했다 -> 원 밖으로 나갈 때까지는 임시 추적 (앱·화면에 알리지 않는다)
+            self.tracker.hold_provisional(TrackerState.ARMED, self.tracker.start_position)
+            self._prepare_tracking()
+        elif self.tracker.confirmed and self.tracker.state == TrackerState.TRACKING and detection is None:
+            self._recover_started_putt(frame, now)
+
+        was_provisional = self.tracker.provisional
+        if was_provisional:
+            self._step_provisional(frame, detection, now, finish_reason)
+            finish_reason = None
+        elif (
             finish_reason is None
             and not was_armed
             and self.tracker.state == TrackerState.TRACKING
@@ -628,7 +646,9 @@ class VisionEngine(QObject):
             # 점이 몇 개뿐인 믿을 수 없는 궤적이었다 -> 결과를 저장·전송하지 않고 다음 공을 기다린다
             finish_reason = None
 
-        if was_armed and self.tracker.state == TrackerState.TRACKING:
+        if was_provisional:
+            pass  # 확정됐다면 _step_provisional이 이미 알렸다
+        elif was_armed and self.tracker.state == TrackerState.TRACKING:
             # 이번 프레임에서 공이 움직여 추적이 시작됐다 (ARMED -> TRACKING).
             self._announce_tracking_started("시작 위치에서 공이 움직임")
         elif not was_armed and finish_reason is None:
@@ -964,7 +984,7 @@ class VisionEngine(QObject):
         점이 tracking.short_track_max_points(기본 4)개 이하일 때, 끝난 이유에 따라 이렇게 판단한다.
           - 정지: 버린다. 진짜로 굴러가다 멈춘 공은 10mm마다 점이 남아서 점이 훨씬 많다.
           - 화면 이탈: 마지막으로 본 위치가 시작점에서 short_track_min_distance_mm(기본 300mm) 미만이면 버린다.
-          - 홀인: 출발 속도가 LAUNCH_MAX_SPEED_MM_S(있을 수 없는 속도)를 넘을 때만 버린다. 그 밖의 홀인은 살린다.
+          - 홀인: 출발 속도가 tracking.max_launch_speed_mm_s(있을 수 없는 속도)를 넘을 때만 버린다. 그 밖의 홀인은 살린다.
             (2026-12-22 20:38:18: 매트에 놓여 있던 다른 공을 8363mm/s로 굴러간 공으로 착각해 가짜 홀인이 됐다)
         버리면 앱에는 RESULT 대신 TRACK CANCEL(reason "SHORT_TRACK")을 보내고 다음 공을 기다린다.
         """
@@ -975,9 +995,9 @@ class VisionEngine(QObject):
         if reason == HOLE_REASON:
             # 로그·앱에 나가는 출발 속도(TRACK LAUNCH)와 같은 방법으로 계산한다
             launch = compute_launch(self.trajectory_to_real(), self.protocol_handler.launch_window_s, final=True)
-            if launch is None or launch.speed <= LAUNCH_MAX_SPEED_MM_S:
+            if launch is None or not self._too_fast(launch.speed):
                 return False
-            why = f"출발 속도 {launch.speed:.0f}mm/s가 최대 {LAUNCH_MAX_SPEED_MM_S:.0f}mm/s를 넘음"
+            why = f"출발 속도 {launch.speed:.0f}mm/s가 최대 {tracker.max_launch_speed_mm_s:.0f}mm/s를 넘음"
         elif reason == LOST_REASON:
             last = tracker.last_seen_position
             if start is None or last is None:
@@ -1065,7 +1085,10 @@ class VisionEngine(QObject):
         # TRACKING에 머물러서 컨트롤이 결과를 못 받는다).
         if self.tracker.state == TrackerState.TRACKING:
             finish_reason = self.tracker.update_detection(None, None, now)
-            if finish_reason is not None:
+            if finish_reason is not None and self.tracker.provisional:
+                self._step_provisional(None, None, now, finish_reason)  # 확정 전이었다 -> 결과 없이 다시 대기
+                self.protocol_handler.on_frame(None, now)
+            elif finish_reason is not None:
                 discarded = self._discard_short_track(finish_reason)
                 self.protocol_handler.on_frame(None, now)  # STATUS(FINISHED)가 RESULT보다 먼저 간다 (버렸으면 READY)
                 if not discarded:
@@ -1157,7 +1180,7 @@ class VisionEngine(QObject):
             self.preprocessor.lens_text(),
             "OK" if self.camera_ok else "LOST",
             self.protocol_server.client_count(),
-            self.tracker.state.name,
+            self.tracker.shown_state.name,
             self.error_count,
             self._stats_size_rejected,
             len(self.static_objects.objects),
@@ -1454,13 +1477,13 @@ class VisionEngine(QObject):
     # 좌표 변환 · 통계 · 저장
     # ------------------------------------------------------------------
     def trajectory_to_real(self) -> list[TrajectoryPoint]:
-        """현재 궤적 전체를 매트 실제 좌표(mm)로 변환한다.
+        """현재 궤적 전체를 매트 실제 좌표(mm)로 변환한다 (임시 추적 중이면 화면에 남아 있는 이전 퍼팅의 궤적).
 
         호출하기 전에 calibration.is_calibrated()가 True인지 확인해야 한다
         (그래야 pixel_to_real이 항상 값을 돌려준다).
         """
         result = []
-        for p in self.tracker.trajectory:
+        for p in self.tracker.shown_trajectory:
             real_x, real_y = self.calibration.pixel_to_real(p.x, p.y)
             result.append(TrajectoryPoint(x=real_x, y=real_y, timestamp=p.timestamp))
         return result
@@ -1468,13 +1491,13 @@ class VisionEngine(QObject):
     def real_start_stop(self) -> tuple[tuple | None, tuple | None]:
         """시작점·정지점을 mm 좌표로 돌려준다 (없거나 캘리브레이션 전이면 None)."""
         start = (
-            self.calibration.pixel_to_real(*self.tracker.start_position)
-            if self.tracker.start_position is not None
+            self.calibration.pixel_to_real(*self.tracker.shown_start_position)
+            if self.tracker.shown_start_position is not None
             else None
         )
         stop = (
-            self.calibration.pixel_to_real(*self.tracker.stop_position)
-            if self.tracker.stop_position is not None
+            self.calibration.pixel_to_real(*self.tracker.shown_stop_position)
+            if self.tracker.shown_stop_position is not None
             else None
         )
         return start, stop
@@ -1668,15 +1691,15 @@ class VisionEngine(QObject):
             self._auto_notice = None
         if not self.calibration.is_calibrated():
             return "자동 모드: 캘리브레이션을 먼저 해 주세요"
-        state = self.tracker.state
+        state = self.tracker.shown_state
         if state == TrackerState.ARMED:
             return "준비 완료 - 퍼팅하세요"
         if state == TrackerState.TRACKING:
             return "추적 중..."
         if state == TrackerState.FINISHED:
-            reason = self.tracker.finish_reason or "-"
-            if self.tracker.finish_hole is not None:
-                reason += f" ({self.tracker.finish_hole}번 컵)"
+            reason = self.tracker.shown_finish_reason or "-"
+            if self.tracker.shown_finish_hole is not None:
+                reason += f" ({self.tracker.shown_finish_hole}번 컵)"
             return f"결과: {reason} - 다음 퍼팅은 공을 시작 구역에 놓으세요"
         if state in (TrackerState.READY, TrackerState.FINISHED) and self.auto.near_miss:
             # 34단계: 공이 가만히 놓였는데 시작 구역 원 밖
@@ -1744,6 +1767,14 @@ class VisionEngine(QObject):
     def _announce_tracking_started(self, why: str) -> None:
         """추적이 시작됐다고 로그·앱·화면에 알린다. 앱에는 STATUS(TRACKING)보다 먼저 TRACK START 이벤트를 보낸다."""
         logger.info("추적 시작 (%s)", why)
+        if not self.tracker.confirmed:
+            self._prepare_tracking()  # 임시 추적을 거쳤으면 공이 움직이기 시작할 때 이미 했다
+        self.protocol_handler.on_tracking_started(self.tracker.tracking_started_at)
+        self.tracking_started.emit()
+        self.trajectory_updated.emit()
+
+    def _prepare_tracking(self) -> None:
+        """공이 움직이기 시작했을 때 엔진 안에서 할 준비 (밖에는 알리지 않는다)."""
         if self.static_collector.active:
             # 공이 움직이는 중에는 '가만히 있는 물체'를 제대로 모을 수 없다 -> 수집 취소 (이전 목록 유지)
             self._cancel_static_scan("추적 시작")
@@ -1751,9 +1782,122 @@ class VisionEngine(QObject):
         if self._parked_scan_at is None or now - self._parked_scan_at > PARKED_STALE_S:
             # 42단계: 준비(ARMED) 없이 바로 친 퍼팅 등 - 다른 공 위치 기억이 없거나 오래됐으면 지금 한 번 본다
             self._scan_parked_balls(self.last_raw_frame, now)
-        self.protocol_handler.on_tracking_started(self.tracker.tracking_started_at)
-        self.tracking_started.emit()
-        self.trajectory_updated.emit()
+
+    # ------------------------------------------------------------------
+    # 임시 추적: 시작 구역 원 밖으로 나가야 퍼팅으로 확정한다
+    # ------------------------------------------------------------------
+    # 왜 필요한가 (현장 로그 2026-12-24): 공이 시작점에서 20mm만 움직여도 추적이 시작돼서, 공 자리를 고치거나
+    # 퍼터로 건드린 것이 결과로 저장됐다 (시작 구역 안에서 끝난 결과 19건).
+    # 방법: 공이 움직이면 안에서는 평소처럼 따라가되(궤적·출발 시각 기록), 확정될 때까지 앱·화면·음성에는
+    # 알리지 않는다. 원 밖으로 나가고 min_putt_distance_mm 이상 움직이면 그때 확정해서 TRACK START를 보낸다.
+    def _needs_confirmation(self) -> bool:
+        """지금 시작점에서 움직인 공은 확정을 기다려야 하는지 (자동 흐름 + 시작 구역이 있을 때만)."""
+        start = self.tracker.start_position
+        if start is None or not self._auto_active():
+            return False
+        return self.auto.needs_confirmation(self.calibration.pixel_to_real(*start), self.auto_zone_mm())
+
+    def _step_provisional(self, frame, detection, now: float, finish_reason: str | None) -> None:
+        """임시 추적 중 매 프레임: 퍼팅으로 확정하거나, 멈춤·사라짐이면 알림 없이 다시 추적 대기로 돌아간다."""
+        if finish_reason is not None:
+            self._cancel_provisional(frame, finish_reason)
+            return
+        if detection is None:
+            self._recover_started_putt(frame, now)
+        if self._check_false_start(frame, now):
+            return  # 공은 시작점에 그대로 있었다 (_cancel_false_start가 알림 없이 되돌렸다)
+        self._confirm_if_left_zone(frame)
+
+    def _confirm_if_left_zone(self, frame) -> bool:
+        """공이 원 밖으로 충분히 나갔으면 퍼팅으로 확정하고 앱·화면에 알린다. 확정했으면 True."""
+        start = self.tracker.start_position
+        last = self.tracker.trajectory[-1]
+        start_mm = self.calibration.pixel_to_real(*start)
+        last_mm = self.calibration.pixel_to_real(last.x, last.y)
+        if not self.auto.left_zone(last_mm, start_mm, self.auto_zone_mm()):
+            return False
+        if self._ball_still_at(frame, start):
+            return False  # 공은 시작점에 그대로 있다 -> 퍼터 등 다른 물체를 따라간 것이라 확정하지 않는다
+        was_armed = self.tracker.shown_state == TrackerState.ARMED
+        self.tracker.confirm_provisional()
+        if was_armed:
+            why = "시작 구역 밖으로 나감"
+        else:
+            # 준비(ARMED) 전에 친 퍼팅: 앱은 시작점을 아직 모르므로 먼저 알려 준다
+            self.auto.reset()
+            self.protocol_handler.on_auto_init(start_mm)
+            why = f"준비 전에 친 퍼팅 - 가만히 있던 자리 {_mm_text(start_mm)}에서 시작 구역 밖으로 나감"
+        self._announce_tracking_started(why)
+        self.auto_changed.emit()
+        self.changed.emit()
+        return True
+
+    def _recover_started_putt(self, frame, now: float) -> None:
+        """추적을 막 시작했는데 공을 놓쳤으면, 빠르게 굴러 나간 공을 넓게 찾아 추적을 이어 간다.
+
+        추적 대기 중의 '빠른 출발을 다시 찾음'(_try_launch_recovery)은 공이 움직인 것을 한 번이라도 보면 끝난다.
+        그런데 빠른 공은 한 장만 시작점 근처에서 보이고 다음 장에는 예상 위치를 벗어날 수 있다.
+        """
+        tracker = self.tracker
+        if len(tracker.trajectory) > RECOVER_MAX_POINTS or tracker.trajectory[-1].timestamp >= now:
+            return
+        launch = self._find_launch(frame, now, tracker.start_position, tracker.tracking_started_at)
+        if launch is None:
+            return
+        tracker.resume_from(launch["points"])
+        self._continue_search_after_launch(launch, now)
+        logger.info(
+            "빠른 출발을 다시 찾음 - 움직이기 시작한 뒤 놓친 공을 %.0fms에 %.0fmm/s로 다시 찾아 추적을 이어 갑니다",
+            launch["elapsed"] * 1000,
+            launch["speed"],
+        )
+
+    def _cancel_provisional(self, frame, reason: str) -> None:
+        """확정 전에 멈췄거나 사라졌다: 결과·취소 신호 없이 다시 추적 대기로 돌아간다."""
+        tracker = self.tracker
+        start = tracker.start_position
+        if reason != STOP_REASON:
+            # 사라짐 (공을 집어 감, 가려짐): 원래 자리에서 기다린다. 계속 안 보이면 자동 흐름이 대기를 푼다
+            self._end_provisional(start, "공이 사라짐", gone_since=tracker.lost_since)
+            return
+        stop = tracker.stop_position
+        zone_mm = self.auto_zone_mm()
+        away = self.calibration.mm_radius_to_px(start, FALSE_START_AWAY_MM)
+        # 시작점 가까이에 멈췄으면 그 공이 바로 움직인 공이다. 멀리서 멈췄는데 시작점에도 공이 있을 때만 '다른 물체를 쫓은 것'
+        far = away is not None and math.hypot(stop[0] - start[0], stop[1] - start[1]) > away
+        if far and self._ball_still_at(frame, start):
+            self._end_provisional(start, "공이 시작점에 그대로 있음")
+        elif zone_mm is None or self.auto.in_zone(self.calibration.pixel_to_real(*stop), zone_mm):
+            self._end_provisional(stop, "시작 구역 안에서 멈춤")
+        else:
+            self._end_provisional(None, "시작 구역 밖에서 멈춤")
+
+    def _end_provisional(self, position, why: str, gone_since: float | None = None) -> None:
+        """임시 추적을 끝내고 조용히 되돌린다. position: 새 시작점(px), None이면 시작점을 지우고 준비 상태(READY)로."""
+        tracker = self.tracker
+        moved = len(tracker.trajectory)
+        tracker.end_provisional(position)
+        if position is None and tracker.state == TrackerState.ARMED:
+            tracker.reset_trajectory()
+        self.search.reset()
+        self.auto.reset()
+        if tracker.state == TrackerState.ARMED:
+            self.auto.ball_gone_since(gone_since)
+        self._launch_prev = None
+        self._idle_ball = None
+        self._armed_seen_at = None
+        self._home_frames = None
+        self._false_start_frames = 0
+        start = tracker.start_position
+        logger.info(
+            "퍼팅으로 확정하지 않음 (%s, 점 %d개) - 상태 %s, 시작점 %s",
+            why,
+            moved,
+            tracker.state.name,
+            _mm_text(self.calibration.pixel_to_real(*start) if start is not None else None),
+        )
+        self.auto_changed.emit()
+        self.changed.emit()  # 화면의 시작점 표시만 새 자리로 옮긴다
 
     def _try_launch_recovery(self, frame, now: float) -> None:
         """33단계: 추적 대기 중 공이 시작점 주변(검색 반경 150mm)에서 갑자기 사라졌을 때, 빠르게 굴러 나간 공을 찾는다.
@@ -1839,6 +1983,10 @@ class VisionEngine(QObject):
                 step = math.hypot(c_mm[0] - p_mm[0], c_mm[1] - p_mm[1])
                 if step < min_step or c_dist <= p_dist:
                     continue
+                if self._too_fast(step / second_dt) or self._too_fast(p_dist / first_dt):
+                    # 있을 수 없는 속도: 놓여 있던 서로 다른 공 두 개를 한 공으로 본 것 (현장 2026-12-22 20:38:18).
+                    # 이 짝만 버린다 -> 다른 짝과 다음 프레임에서 진짜 공을 계속 찾는다
+                    continue
                 cos = (
                     (p_mm[0] - start_mm[0]) * (c_mm[0] - start_mm[0]) + (p_mm[1] - start_mm[1]) * (c_mm[1] - start_mm[1])
                 ) / (p_dist * c_dist)
@@ -1867,6 +2015,11 @@ class VisionEngine(QObject):
             "elapsed": elapsed,
             "velocity_px": ((c_px[0] - p_px[0]) / second_dt, (c_px[1] - p_px[1]) / second_dt),
         }
+
+    def _too_fast(self, speed_mm_s: float) -> bool:
+        """퍼팅으로는 있을 수 없는 속도인지 (tracking.max_launch_speed_mm_s, 0이면 검사하지 않음)."""
+        limit = self.tracker.max_launch_speed_mm_s
+        return limit > 0 and speed_mm_s > limit
 
     def _continue_search_after_launch(self, launch: dict, now: float) -> None:
         """다음 프레임부터 예상 위치 주변을 찾도록 검색 계획에 위치·속도를 넣어 준다."""
@@ -1970,13 +2123,24 @@ class VisionEngine(QObject):
         (연속이 아니어도 된다 - 퍼터가 사이사이 공을 가리므로) 보였을 때만 True.
         """
         if self._home_frames is None or self._home_frames["started"] != started:
-            self._home_frames = {"started": started, "count": 0}  # 새 추적 -> 처음부터 센다
+            self._home_frames = {"started": started, "count": 0, "last": None, "jumped": True}  # 새 추적 -> 처음부터 센다
         detection = self.last_detection
         if detection is None:
             return False
         home = self.tracker.arm_move_threshold(start) * FALSE_START_HOME_RATIO
+        previous = self._home_frames["last"]  # 직전에 본 (x, y, 시각)
+        now = self._clock_hint
+        self._home_frames["last"] = (detection.x, detection.y, now)
         if math.hypot(detection.x - start[0], detection.y - start[1]) > home:
             return False
+        if self.tracker.confirmed and previous is not None:
+            # 원 밖으로 나가 확정된 퍼팅: 경사 때문에 굴러 돌아온 공은 퍼팅으로 남기고, 갑자기 나타난 공만 센다
+            if math.hypot(previous[0] - start[0], previous[1] - start[1]) > home:
+                a, b = self.calibration.pixel_to_real(*previous[:2]), self.calibration.pixel_to_real(detection.x, detection.y)
+                allowed = HOME_JUMP_MM + HOME_JUMP_SPEED_MM_S * (now - previous[2])
+                self._home_frames["jumped"] = math.hypot(a[0] - b[0], a[1] - b[1]) > allowed
+            if not self._home_frames["jumped"]:
+                return False
         self._home_frames["count"] += 1
         return self._home_frames["count"] >= FALSE_START_FRAMES
 
@@ -1990,6 +2154,8 @@ class VisionEngine(QObject):
          자동 흐름의 '자리 고쳐 놓기'가 먼저 판단한다 - 그쪽에서 걸러지면 여기까지 오지 않는다)
         취소했으면 True.
         """
+        if self.tracker.confirmed:
+            return False  # 원 밖으로 나갔다가 시작점까지 굴러 돌아온 퍼팅 (다른 공이 나타난 경우는 위에서 이미 걸렀다)
         start = self.tracker.start_position
         end = self.tracker.stop_position if reason == STOP_REASON else self.tracker.last_seen_position
         if start is None or end is None or not self.calibration.is_calibrated():
@@ -2011,6 +2177,9 @@ class VisionEngine(QObject):
 
         rearm_at: 다시 대기할 자리(px). 없으면 원래 시작점 (44단계: 시작점에서 '정지'로 끝난 경우는 멈춘 자리).
         """
+        if self.tracker.provisional:
+            self._end_provisional(rearm_at if rearm_at is not None else start, "공이 시작점에 그대로 있음")
+            return  # 아직 앱에 추적 시작을 알리지 않았으므로 취소도 알리지 않는다
         start_mm = self.calibration.pixel_to_real(*start)
         logger.info(
             "가짜 출발로 보고 추적을 취소 - 공은 시작점 %s에 그대로 있습니다 (다른 물체를 쫓던 점 %d개 버림, 결과를 보내지 않습니다)",
@@ -2271,7 +2440,8 @@ class VisionEngine(QObject):
                 self._idle_ball = None  # 굴러간 공이 없다 (집어 감 등)
             return
         start = ball["px"]
-        keep = self.tracker.state == TrackerState.FINISHED
+        visible_state, visible_start = self.tracker.state, self.tracker.start_position
+        keep = visible_state == TrackerState.FINISHED
         self._idle_ball = None
         if not (
             self.tracker.register_start_position(start[0], start[1], keep_previous=keep)
@@ -2280,6 +2450,14 @@ class VisionEngine(QObject):
             return
         self.tracker.mark_still(ball["seen"])
         if not self.tracker.begin_tracking_from(launch["points"]):
+            return
+        if self._needs_confirmation():
+            # 아직 시작 구역 원 안일 수 있다 -> 확정될 때까지 앱·화면에는 지금 상태(READY/FINISHED) 그대로 보인다
+            self.tracker.hold_provisional(visible_state, visible_start)
+            self._prepare_tracking()
+            self.search.reset()
+            self._continue_search_after_launch(launch, now)
+            self._confirm_if_left_zone(frame)
             return
         self.auto.reset()
         self.search.reset()
