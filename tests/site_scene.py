@@ -124,7 +124,7 @@ class SiteTestCase(EngineTestCase):
         self.assertLess(((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5, within, f"{a} / {b}")
 
 
-def path(start, end, speed, slow=0.965, hidden=None):
+def path(start, end, speed, slow=0.965, hidden=None, fps=FPS):
     """start에서 end까지 직선으로 굴러가는 공 (speed mm/s, 한 장마다 slow배로 느려짐, 마지막 점은 end).
 
     hidden=(a, b): 출발점에서 a~b mm 사이를 지나는 동안에는 공이 안 보인다 (None을 넣는다).
@@ -133,7 +133,7 @@ def path(start, end, speed, slow=0.965, hidden=None):
     ux, uy = (end[0] - start[0]) / length, (end[1] - start[1]) / length
     gone, points = 0.0, []
     while gone < length:
-        gone = min(length, gone + max(speed, 60) / FPS)
+        gone = min(length, gone + max(speed, 60) / fps)
         speed *= slow
         visible = hidden is None or not hidden[0] < gone < hidden[1]
         points.append((start[0] + ux * gone, start[1] + uy * gone) if visible else None)
