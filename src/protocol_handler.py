@@ -512,14 +512,14 @@ class ProtocolHandler:
 
     def _cmd_abort(self, message: dict) -> None:
         """추적 대기(ARMED)나 추적(TRACKING)을 멈추고 READY로 돌아간다 (시작점은 남는다)."""
-        if not self._engine.abort():
+        if not self._engine.abort("앱 명령 ABORT"):
             return self._ng("ABORT", "bad_state")
         self._respond({"cmd": "ABORT", "result": "OK"})
         self._engine.changed.emit()
 
     def _cmd_reset(self, message: dict) -> None:
         """시작점·궤적·마지막 결과를 지우고 READY로 돌아간다 (캘리브레이션은 남는다)."""
-        if not self._engine.reset():
+        if not self._engine.reset("앱 명령 RESET"):
             return self._ng("RESET", "bad_state")
         self._last_result = None
         self._respond({"cmd": "RESET", "result": "OK"})

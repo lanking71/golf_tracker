@@ -416,6 +416,10 @@ class VisionEngine(QObject):
         self._picture_frames: list = []
         self._picture_pending: dict | None = None
         self._picture_stats: dict = {}
+        # 미뤄 둔 점을 궤적에 넣다가 난 끝 판정 (정지 등). 버리지 않고 이번 프레임의 끝 판정으로 쓴다 (_add_held_point)
+        self._held_finish: str | None = None
+        # 앱에 추적 시작을 알렸고 아직 끝난 이유를 로그에 남기지 않았는지 (이유 없이 끝나면 경고, _warn_silent_end)
+        self._track_open = False
         self._side_jump: dict | None = None  # 옆으로 튀어서 확인을 기다리는 후보 {"pos", "t", "still"}
         # 43단계: 추적 중 다른 공을 맞혔으면 그 공을 따로 따라간다 {"pos": 지금 위치 px, "vel": 속도 px/초, "t": 시각, "missed": 못 찾은 횟수}
         # 44단계: + "seen_t": 실제로 마지막 본 시각, "margin": 그 자리로 보는 반경(px, 못 찾을수록 넓어진다)
@@ -501,6 +505,8 @@ class VisionEngine(QObject):
 
     def shutdown(self) -> None:
         """프로그램을 끝낼 때 타이머를 멈추고 서버·카메라를 정리한다."""
+        if self._track_open and self.tracker.state == TrackerState.TRACKING:
+            self.log_manual_end(TrackerState.TRACKING, "프로그램 종료")
         self._timer.stop()
         if self._stats_timer is not None:
             self._stats_timer.stop()
@@ -636,8 +642,9 @@ class VisionEngine(QObject):
         self.search.observe((detection.x, detection.y) if detection is not None else None, now)
 
         was_armed = self.tracker.state == TrackerState.ARMED
-        finish_reason = None
-        if detection is None and self.tracker.lost_hole is not None:
+        # 미뤄 둔 점을 넣는 동안 이미 '정지'로 끝났으면 그 판정을 쓴다 (예전에는 버려져서 결과가 사라졌다)
+        finish_reason = self._take_held_finish()
+        if finish_reason is None and detection is None and self.tracker.lost_hole is not None:
             # 26단계(25단계 보완): 홀인 확인 중. 공이 컵에 들어간 게 아니라 컵 테두리에 붙어 멈췄으면 정지로 끝낸다
             finish_reason = self._check_ball_at_rim(frame, now)
         else:
@@ -711,6 +718,7 @@ class VisionEngine(QObject):
 
         if finish_reason is not None:
             self._finish_tracking(finish_reason)
+        self._warn_silent_end()
 
         # 26단계: 자동 흐름 (공이 놓이면 준비, 공을 집어 가면 대기 해제 등)
         self._auto_step(detection, now)
@@ -993,6 +1001,7 @@ class VisionEngine(QObject):
         logger.info(
             "추적 종료 (%s) - 기록된 점 %d개, 끝 위치 %s", reason, len(self.tracker.trajectory), self._end_text(reason)
         )
+        self._track_open = False
         self.protocol_handler.on_finished(reason)
         if self._auto_active():
             # 26단계: 다음 퍼팅은 공을 집었다가(또는 움직였다가) 시작 구역에 다시 놓아야 준비된다
@@ -1068,6 +1077,7 @@ class VisionEngine(QObject):
             self._end_text(reason),
             why,
         )
+        self._track_open = False
         self.protocol_handler.on_tracking_cancelled("SHORT_TRACK")
         if self._auto_active() or start is None:
             # 자동 흐름: 시작점을 지우고 READY로 -> 시작 구역에 공이 놓이면(또는 이미 있으면) 바로 다시 준비된다
@@ -1498,19 +1508,58 @@ class VisionEngine(QObject):
         self.armed.emit()  # 38단계: 음성 안내 '공이 준비되었습니다'
         return True
 
-    def abort(self) -> bool:
-        """'추적 중지' / 앱의 ABORT: 추적 대기(ARMED)나 추적(TRACKING)을 멈추고 READY로 돌아간다."""
+    def abort(self, source: str = "엔진 abort()") -> bool:
+        """앱의 ABORT: 추적 대기(ARMED)나 추적(TRACKING)을 멈추고 READY로 돌아간다. source: 로그에 남길 이유."""
+        before = self.tracker.state
         if not self.tracker.stop_tracking():
             return False
+        self.log_manual_end(before, source)
         self._hold_auto_after_button()
         return True
 
-    def reset(self) -> bool:
-        """'궤적 초기화' / 앱의 RESET: 시작점과 궤적을 지우고 READY로 돌아간다 (캘리브레이션은 유지)."""
+    def reset(self, source: str = "엔진 reset()") -> bool:
+        """앱의 RESET: 시작점과 궤적을 지우고 READY로 돌아간다 (캘리브레이션은 유지). source: 로그에 남길 이유."""
+        before = self.tracker.state
         if not self.tracker.reset_trajectory():
             return False
+        self.log_manual_end(before, source)
         self._hold_auto_after_button()
         return True
+
+    def log_manual_end(self, before: TrackerState, source: str) -> None:
+        """사람이나 앱이 추적 대기·추적을 끝냈다: 무엇이 끝냈는지 로그에 남긴다. before: 끝내기 직전 상태.
+
+        현장 2026-12-24 14:47:50: 퍼팅이 결과도 취소 로그도 없이 끝나서, 버튼 때문인지 버그인지 바로 알 수 없었다.
+        """
+        if before == TrackerState.TRACKING:
+            logger.info("추적을 끝냄 (이유: %s) - 추적 중이던 퍼팅의 결과를 저장·전송하지 않습니다", source)
+        elif before == TrackerState.ARMED:
+            logger.info("추적 대기를 끝냄 (이유: %s)", source)
+        self._track_open = False
+
+    def _warn_silent_end(self) -> None:
+        """추적 시작을 알린 퍼팅이 이유를 남기지 않고 끝났으면 경고한다 (결과가 사라진 것을 로그로 찾을 수 있게)."""
+        if self._track_open and self.tracker.state != TrackerState.TRACKING:
+            self._track_open = False
+            logger.warning(
+                "추적이 이유 없이 끝남 - 상태 %s, 판정 %s, 점 %d개. 결과를 저장·전송하지 못했습니다 (프로그램 오류)",
+                self.tracker.state.name, self.tracker.finish_reason, len(self.tracker.trajectory),
+            )
+
+    def _add_held_point(self, x: float, y: float, t: float) -> None:
+        """확인을 기다리느라 미뤄 둔 점을 궤적에 넣는다. 그 점에서 추적이 끝나면 끝 판정을 기억해 둔다.
+
+        현장 2026-12-24 14:47:50: 여기서 난 '정지' 판정을 버려서, 추적은 끝났는데 결과가 저장도 전송도 되지 않았다.
+        """
+        self.tracker.add_trajectory_point(int(x), int(y), t)
+        reason = self.tracker.update_detection(int(x), int(y), t)
+        if reason is not None:
+            self._held_finish = reason
+
+    def _take_held_finish(self) -> str | None:
+        """_add_held_point가 기억해 둔 끝 판정을 꺼낸다 (한 번만). 그 사이 상태가 바뀌었으면 쓰지 않는다."""
+        reason, self._held_finish = self._held_finish, None
+        return reason if self.tracker.state == TrackerState.FINISHED else None
 
     def _hold_auto_after_button(self) -> None:
         """버튼(또는 앱 명령)으로 멈췄을 때: 공을 집었다가 다시 놓기 전에는 자동으로 다시 준비하지 않는다.
@@ -1818,6 +1867,7 @@ class VisionEngine(QObject):
     def _announce_tracking_started(self, why: str) -> None:
         """추적이 시작됐다고 로그·앱·화면에 알린다. 앱에는 STATUS(TRACKING)보다 먼저 TRACK START 이벤트를 보낸다."""
         logger.info("추적 시작 (%s)", why)
+        self._track_open = True
         if not self.tracker.confirmed:
             self._prepare_tracking()  # 임시 추적을 거쳤으면 공이 움직이기 시작할 때 이미 했다
         self.protocol_handler.on_tracking_started(self.tracker.tracking_started_at)
@@ -2262,6 +2312,7 @@ class VisionEngine(QObject):
             _mm_text(start_mm),
             point_count,
         )
+        self._track_open = False
         self.protocol_handler.on_tracking_cancelled("FALSE_START")
         self.tracker.stop_tracking()  # TRACKING -> READY (궤적은 다음 줄의 등록이 지운다. 이미 FINISHED면 그대로 다음 줄로)
         rearm = rearm_at if rearm_at is not None else start
@@ -2879,8 +2930,7 @@ class VisionEngine(QObject):
             return False
         if not pending["ok"]:
             x, y = pending["pos"]
-            self.tracker.add_trajectory_point(int(x), int(y), pending["t"])
-            self.tracker.update_detection(int(x), int(y), pending["t"])
+            self._add_held_point(x, y, pending["t"])
             self.search.observe((x, y), pending["t"])
         self._picture_pending["ok"] = True
         return True
@@ -2967,8 +3017,7 @@ class VisionEngine(QObject):
         # 진짜로 방향이 바뀐 공: 미뤄 둔 점부터 이어서 기록한다
         self._side_jump = None
         (x, y), t = pending["pos"], pending["t"]
-        self.tracker.add_trajectory_point(int(x), int(y), t)
-        self.tracker.update_detection(int(x), int(y), t)
+        self._add_held_point(x, y, t)
         self.search.last_position, self.search.last_time, self.search.lost_frames = (x, y), t, 0
         if now > t:
             self.search.velocity = ((blob.x - x) / (now - t), (blob.y - y) / (now - t))
@@ -3137,6 +3186,7 @@ class VisionEngine(QObject):
             max_distance,
             self.auto.min_putt_distance_mm,
         )
+        self._track_open = False
         self.protocol_handler.on_tracking_cancelled("READDRESS")
         self.auto.reset()
         if stop_mm is not None and self._ball_in_auto_zone(stop_mm):

@@ -696,7 +696,10 @@ class MainWindow(QMainWindow):
             elif action == "start_tracking":
                 self.engine.start_tracking()
             elif action is not None:
-                getattr(self.tracker, action)()
+                before = self.tracker.state
+                if getattr(self.tracker, action)():
+                    # 추적(대기) 중에 눌렀으면 무엇이 끝냈는지 로그에 남긴다
+                    self.engine.log_manual_end(before, f"화면 '{button_name}' 버튼")
             self._update_status_badge()
             if action == "calibrate" and not auto_ok:
                 # 상태 배지를 먼저 갱신한 뒤 안내 문구를 잠깐 덮어 보여준다.
