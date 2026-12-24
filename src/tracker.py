@@ -212,6 +212,9 @@ class Tracker:
         self.short_track_min_distance_mm = _number_setting(
             loaded, "short_track_min_distance_mm", DEFAULT_SHORT_TRACK_MIN_DISTANCE_MM
         )
+        # 궤적이 놓인 공으로 넘어가지 않게 하는 검사 두 가지 (엔진이 쓴다. false로 끌 수 있다)
+        self.side_jump_check = bool(loaded.get("side_jump_check", True))
+        self.pre_putt_photo_check = bool(loaded.get("pre_putt_photo_check", True))
         self.max_launch_speed_mm_s = _number_setting(
             loaded, "max_launch_speed_mm_s", DEFAULT_MAX_LAUNCH_SPEED_MM_S
         )
