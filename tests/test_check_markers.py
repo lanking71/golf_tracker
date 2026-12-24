@@ -121,6 +121,33 @@ class CheckMarkersTests(unittest.TestCase):
             steps += [((i,), 1.2), ((), 1.2)]
         self.assertFourDots(check_markers.check_video(self.video("하나씩.avi", "MJPG", steps)))
 
+    def test_one_video_per_dot(self):
+        """점마다 따로 찍은 영상 4개 (끔 3초 -> 켬 3초)를 한꺼번에 넣으면 네 점이 하나로 합쳐진다."""
+        paths = [self.video(f"점{i + 1}.mp4", "mp4v", [((), 3), ((i,), 3)]) for i in range(4)]
+        code, text = self.run_tool("--video", *paths)
+        self.assertEqual(code, 0, text)
+        for i, name in enumerate(NAMES):
+            part = text.split(f"--- 점{i + 1}.mp4")[1].split("---")[0]
+            self.assertIn(f"찾은 점 [{name}]", part)
+            self.assertEqual(part.count("찾은 점"), 1)
+        total = text.split("--- 모두 합친 결과")[1]
+        self.assertIn("점으로 인정한 곳 4개", total)
+        self.assertNotIn("못 찾음", total)
+        result = check_markers.read_image(self.folder / "점1_찾은점.png")
+        green = np.all(result == (0, 255, 0), axis=2)
+        for end in ENDS:
+            x, y = (int(v) for v in self.scene.px(*end))
+            self.assertGreater(np.count_nonzero(green[y - 20:y + 20, x - 20:x + 20]), 20)
+
+    def test_one_bad_video_does_not_hide_the_others(self):
+        good = self.video("점1.mp4", "mp4v", [((), 1.5), ((0,), 1.5)])
+        same = self.video("점2.mp4", "mp4v", [((), 2)])  # 점을 켜지 않은 영상
+        code, text = self.run_tool("--video", good, same, str(self.folder / "없음.mp4"))
+        self.assertEqual(code, 1)
+        self.assertIn("[왼쪽 위] 찾음", text)
+        self.assertIn("[오른쪽 위] 못 찾음", text)
+        self.assertIn("읽지 못한 영상이 2개", text)
+
     def test_video_with_given_times(self):
         path = self.video("시간.mp4", "mp4v", [((0, 1, 2, 3), 1.5), ((), 1.5)])
         self.assertFourDots(check_markers.check_video(path, on_time=(0.2, 1.2), off_time=(1.8, 2.8)))

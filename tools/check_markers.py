@@ -9,6 +9,8 @@
         사진은 여러 장씩 줄 수 있다: --on a.png b.png c.png --off d.png e.png
     venv\\Scripts\\python.exe tools\\check_markers.py --video 녹화.mp4
         점을 켜고 끄는 때를 스스로 찾는다. 켠 채로, 끈 채로 각각 1초 이상 가만히 두고 찍어야 한다.
+    venv\\Scripts\\python.exe tools\\check_markers.py --video 점1.mp4 점2.mp4 점3.mp4 점4.mp4
+        점마다 따로 찍은 영상을 한꺼번에 본다. 카메라를 움직이지 않고 찍은 것이어야 한다. 결과 그림은 하나로 합친다.
     venv\\Scripts\\python.exe tools\\check_markers.py --video 녹화.mp4 --off-time 0-2 --on-time 4-6
         스스로 못 찾을 때: 점이 꺼진 시간과 켜진 시간(초)을 직접 알려 준다.
 
@@ -228,6 +230,42 @@ def check_video(path, pre=None, size_range=None, mat_width_mm=DEFAULT_MAT_WIDTH_
     return check_pictures(pairs, picture, size_range)
 
 
+def merge_reports(reports: list[Report]) -> Report:
+    """영상마다 나온 결과를 하나로 합친다. 바탕 그림은 픽셀마다 가장 밝은 값이라, 따로 켠 점이 모두 보인다."""
+    _same_size([report.picture for report in reports])
+    merged: list[Candidate] = []
+    for report in reports:
+        for candidate in report.found + report.rejected:
+            _add(merged, candidate)
+    picture = np.maximum.reduce([report.picture for report in reports])
+    return Report([c for c in merged if c.reason is None], [c for c in merged if c.reason is not None], picture)
+
+
+def check_videos(paths, pre=None, size_range=None, mat_width_mm=DEFAULT_MAT_WIDTH_MM, on_time=None, off_time=None):
+    """영상 여러 개를 하나씩 확인한다. 반환: (합친 결과 또는 None, 읽지 못한 영상 수)
+
+    하나가 잘못돼도 나머지는 계속 확인한다.
+    """
+    reports = []
+    for path in paths:
+        if len(paths) > 1:
+            print(f"--- {Path(path).name}")
+        try:
+            report = check_video(path, pre, size_range, mat_width_mm, on_time, off_time)
+        except CheckError as error:
+            print(f"오류: {error}")
+            continue
+        if len(paths) > 1:
+            for c in report.found:
+                print(f"찾은 점 [{_place(c.spot, report.picture.shape)[0]}]: {_values(c.spot)}")
+            if not report.found:
+                print("점을 찾지 못했습니다")
+        reports.append(report)
+    if len(paths) > 1 and reports:
+        print("--- 모두 합친 결과")
+    return (merge_reports(reports) if reports else None), len(paths) - len(reports)
+
+
 # ----------------------------------------------------------------------
 # 결과 보여 주기
 # ----------------------------------------------------------------------
@@ -296,7 +334,7 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--on", nargs="+", metavar="사진", help="점을 켠 사진")
     parser.add_argument("--off", nargs="+", metavar="사진", help="점을 끈 사진")
-    parser.add_argument("--video", metavar="영상", help="점을 켜고 끄는 것을 찍은 영상 (mp4, avi 등)")
+    parser.add_argument("--video", nargs="+", metavar="영상", help="점을 켜고 끄는 것을 찍은 영상 (mp4, avi 등, 여러 개 가능)")
     parser.add_argument("--on-time", type=_span, metavar="초-초", help="영상에서 점이 켜진 시간")
     parser.add_argument("--off-time", type=_span, metavar="초-초", help="영상에서 점이 꺼진 시간")
     parser.add_argument("--settings", metavar="파일", help="현장 settings.json (카메라 원본일 때만)")
@@ -305,7 +343,7 @@ def main(argv=None) -> int:
     parser.add_argument("--out", metavar="그림", help="결과 그림을 저장할 png 파일")
     args = parser.parse_args(argv)
     if bool(args.video) == bool(args.on or args.off):
-        parser.error("--video 하나만, 또는 --on과 --off를 함께 주세요")
+        parser.error("--video만, 또는 --on과 --off를 함께 주세요")
     if not args.video and not (args.on and args.off):
         parser.error("--on과 --off를 둘 다 주세요")
     if bool(args.on_time) != bool(args.off_time) or (args.on_time and not args.video):
@@ -313,15 +351,20 @@ def main(argv=None) -> int:
     if args.mat_width <= 0:
         parser.error("--mat-width는 0보다 커야 합니다")
 
-    inputs = [args.video] if args.video else args.on + args.off
+    inputs = args.video if args.video else args.on + args.off
     source = Path(inputs[0])
     out = Path(args.out) if args.out else source.with_name(source.stem + "_찾은점.png")
     try:
         if out.resolve() in [Path(p).resolve() for p in inputs]:
             raise CheckError("결과 그림의 이름이 입력 파일과 같습니다. --out을 바꿔 주세요")
         pre = load_preprocessor(args.settings)
+        failed = 0
         if args.video:
-            report = check_video(args.video, pre, args.size, args.mat_width, args.on_time, args.off_time)
+            report, failed = check_videos(
+                args.video, pre, args.size, args.mat_width, args.on_time, args.off_time
+            )
+            if report is None:
+                return 1  # 이유는 영상마다 이미 보여 주었다
         else:
             report = check_photos(args.on, args.off, pre, args.size, args.mat_width)
         for line in report_lines(report):
@@ -331,7 +374,9 @@ def main(argv=None) -> int:
         print(f"오류: {error}")
         return 1
     print(f"결과 그림: {out.resolve()}")
-    return 0
+    if failed:
+        print(f"주의: 읽지 못한 영상이 {failed}개 있습니다. 위의 '오류' 줄을 보세요")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
