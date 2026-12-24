@@ -1322,7 +1322,7 @@ class VisionEngine(QObject):
         problem = check_corners(corners, self.frame_size)
         if problem is not None:
             return problem
-        self.calibration.set_corners(corners)
+        self.calibration.set_corners(corners, exact=True)  # 옮기지 않은 점의 소수 자리를 잃지 않게
         self._save_calibration()
         return None
 
@@ -2906,7 +2906,7 @@ class VisionEngine(QObject):
             width, height = self.frame_size
             old_corners = list(self.calibration.corners)
             turned = [(width - 1 - x, height - 1 - y) for x, y in old_corners]
-            self.calibration.set_corners([turned[2], turned[3], turned[0], turned[1]])
+            self.calibration.set_corners([turned[2], turned[3], turned[0], turned[1]], exact=True)
             self._save_calibration()
             moved_calibration = True
         logger.info(

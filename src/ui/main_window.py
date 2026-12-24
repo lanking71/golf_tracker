@@ -2061,6 +2061,7 @@ class MainWindow(QMainWindow):
     def _draw_calibration_corners(frame, corners: list) -> None:
         """캘리브레이션 중 클릭한 매트 모서리를 골드 점 + 번호로 그린다. (frame을 그 자리에서 수정)"""
         for i, (x, y) in enumerate(corners, start=1):
+            x, y = int(round(x)), int(round(y))  # 모서리가 소수일 수 있는데, 그리기는 정수 픽셀만 받는다
             cv2.circle(frame, (x, y), CALIBRATION_POINT_RADIUS, START_POINT_COLOR_BGR, -1)
             cv2.putText(
                 frame,

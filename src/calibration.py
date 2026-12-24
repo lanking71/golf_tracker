@@ -26,6 +26,9 @@ true(기본값)면, 매트 밖에서 검출된 공은 오검출로 보고 무시
 함께 저장하고(stamp), 나중에 둘 중 하나라도 바뀌면 저장된 모서리가 화면과 맞지 않으므로
 엔진이 '캘리브레이션 안 된 상태'로 취급한다(matches_processing / invalidate).
 예전(21단계까지) 설정 파일에는 이 값이 없으므로 자동으로 무효 처리된다.
+
+마커 캘리브레이션 1단계: 모서리를 소수 픽셀로도 저장할 수 있다(set_corners의 exact). 흰 점 4개로 계산한 매트
+끝점은 소수인데, 정수로 자르면 매트 위에서 몇 mm가 틀어지기 때문이다. 마우스로 찍은 정수 모서리는 예전과 같다.
 """
 
 import math
@@ -223,6 +226,18 @@ def detect_mat_corners(frame: np.ndarray, hsv_lower, hsv_upper) -> list[tuple[in
     return _order_corners(cv2.boxPoints(cv2.minAreaRect(largest)))
 
 
+def _exact_corner_value(value):
+    """모서리 좌표 하나를 소수까지 살려서 돌려준다. 딱 떨어지는 값은 정수로 둔다 (예전 정수 모서리가 100.0으로 바뀌지 않게).
+
+    소수가 아닌 값은 예전처럼 int()로 바꾼다. 무한대·NaN이면 ValueError.
+    """
+    if not isinstance(value, float):
+        return int(value)
+    if not math.isfinite(value):
+        raise ValueError("모서리 좌표가 올바른 숫자가 아닙니다")
+    return int(value) if value.is_integer() else value
+
+
 class Calibration:
     """매트 네 모서리 클릭 + 원근 변환 행렬을 관리하는 클래스."""
 
@@ -240,7 +255,10 @@ class Calibration:
         corners = loaded.get("corners") or []
         # 저장된 값이 깨져 있어도(예: 형식이 다름) 크래시 없이 빈 목록으로 시작한다.
         try:
-            self.corners: list[tuple[int, int]] = [(int(x), int(y)) for x, y in corners]
+            # 정수로 저장된 값은 정수 그대로, 소수로 저장된 값(마커 캘리브레이션)은 소수 그대로 읽는다.
+            self.corners: list[tuple[float, float]] = [
+                (_exact_corner_value(x), _exact_corner_value(y)) for x, y in corners
+            ]
         except (TypeError, ValueError):
             self.corners = []
 
@@ -321,9 +339,14 @@ class Calibration:
             self._compute_matrix()
         return True
 
-    def set_corners(self, corners: list[tuple[int, int]]) -> None:
-        """모서리 4점을 한 번에 설정하고 변환 행렬을 계산한다 (자동 검출 결과 적용용)."""
-        self.corners = [(int(x), int(y)) for x, y in corners]
+    def set_corners(self, corners: list[tuple[float, float]], exact: bool = False) -> None:
+        """모서리 4점을 한 번에 설정하고 변환 행렬을 계산한다 (자동 검출 결과 적용용).
+
+        exact=False(기본): 예전처럼 정수 픽셀로 자른다.
+        exact=True: 소수까지 그대로 쓴다 (마커로 계산한 모서리, 또는 이미 저장된 모서리를 옮길 때).
+        """
+        convert = _exact_corner_value if exact else int
+        self.corners = [(convert(x), convert(y)) for x, y in corners]
         self._compute_matrix()
 
     def auto_calibrate(self, frame: np.ndarray) -> bool:
@@ -465,7 +488,9 @@ class Calibration:
         """
         if len(self.corners) < 4:
             return True
-        contour = np.array(self.corners, dtype=np.int32)
+        # 정수 모서리는 예전과 똑같이 계산하고, 소수 모서리일 때만 소수로 비교한다
+        whole = all(isinstance(value, int) for corner in self.corners for value in corner)
+        contour = np.array(self.corners, dtype=np.int32 if whole else np.float32)
         return cv2.pointPolygonTest(contour, (float(x), float(y)), False) >= 0
 
     def save(self) -> None:
