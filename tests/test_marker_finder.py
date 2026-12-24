@@ -32,7 +32,7 @@ def close_up(index, size=(300, 240)):
 
 
 def measure(count, method="auto", prepare=None, **shoot):
-    """점 count개를 찾아 정답과의 거리를 잰다. 반환: (px 오차 목록, mm 오차 목록, 못 찾은 이유 목록)."""
+    """점 count개를 찾아 정답과의 거리를 잰다. method: "auto", "click"(끈 사진 없이), "click_off"(끈 사진 사용). 반환: (px 오차 목록, mm 오차 목록, 못 찾은 이유 목록)."""
     errors_px, errors_mm, reasons = [], [], []
     for index in range(count):
         scene, x, y, rng = close_up(index)
@@ -44,7 +44,8 @@ def measure(count, method="auto", prepare=None, **shoot):
             offs = [combine_frames(scene.shoot()) for _ in range(2)]
             result = find_marker(on, offs, RANGE)
         else:
-            result = snap_to_marker(on, np.array(truth) + rng.uniform(-12, 12, 2), RANGE)
+            off = combine_frames(scene.shoot()) if method == "click_off" else None
+            result = snap_to_marker(on, np.array(truth) + rng.uniform(-12, 12, 2), RANGE, off=off)
         if result.spot is None:
             reasons.append(result.reason)
             continue
@@ -283,6 +284,23 @@ class SnapTests(unittest.TestCase):
             for power in (40, 110):
                 errors, _mm, _reasons = measure(15, method="click", prepare=prepare, power=power)
                 self.assertLess(max(errors, default=0), 1.5)
+
+    def test_off_picture_makes_clicks_safe_near_shadows_and_wrinkles(self):
+        """끈 사진을 함께 주면 그림자 경계·주름·어두운 점도 모두 정확히 찾는다 (3단계: 수동도 끈 사진부터 찍는다)."""
+        for limit, options in (
+            (0.06, {"prepare": lambda s: s.add_shadow()}),
+            (0.08, {"prepare": lambda s: s.add_shadow(), "gain": 0.75}),
+            (0.3, {"prepare": lambda s: s.add_wrinkles()}),
+        ):
+            errors, _mm, reasons = measure(12, method="click_off", **options)
+            self.assertEqual(reasons, [])
+            self.assertLess(max(errors), limit)
+
+    def test_off_picture_removes_a_ball_under_the_click(self):
+        scene, x, y, _ = close_up(2)
+        scene.add_circle(x, y, 80, WHITE)  # 점과 크기까지 같은 흰 물체
+        on, off = combine_frames(scene.shoot()), combine_frames(scene.shoot())
+        self.assertIsNone(snap_to_marker(on, scene.px(x, y), RANGE, off=off).spot)
 
     def test_click_outside_the_picture(self):
         image = np.zeros((100, 100), np.float32)

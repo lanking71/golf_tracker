@@ -22,6 +22,9 @@ import numpy as np
 NOT_FOUND = "not_found"  # 점다운 밝은 곳이 없음 (모양이 점과 다른 것도 포함)
 AMBIGUOUS = "ambiguous"  # 점처럼 보이는 곳이 여러 개
 BAD_SIZE = "bad_size"  # 둥근 밝은 곳은 있지만 크기가 점과 다름
+# 아래 둘은 find_candidates()로 자세히 볼 때만 쓴다 (게임에는 not_found로 알린다)
+TOO_DIM = "too_dim"  # 주변과 밝기 차이가 너무 작음
+BAD_SHAPE = "bad_shape"  # 둥글지 않음 (많이 잘린 점, 다리, 퍼터 등)
 
 # 점이 주변보다 최소 이만큼(0~255) 밝아야 인정한다. 이보다 어두우면 잡티와 구분하기 어렵다.
 MIN_CONTRAST = 10.0
@@ -208,8 +211,16 @@ def _boxes(mask: np.ndarray, min_size: float):
     return [tuple(int(v) for v in stats[i, :4]) for i in range(1, count) if max(stats[i, 2:4]) >= min_size]
 
 
-def find_marker(on: np.ndarray, offs, diameter_range: tuple[float, float]) -> FindResult:
-    """켠 사진과 끈 사진을 비교해 점 하나를 찾는다.
+@dataclass
+class Candidate:
+    """켠 사진에서 새로 밝아진 곳 하나. reason이 None이면 점으로 인정, 아니면 인정하지 않은 이유."""
+
+    spot: MarkerSpot
+    reason: str | None = None
+
+
+def find_candidates(on: np.ndarray, offs, diameter_range: tuple[float, float]) -> list[Candidate]:
+    """새로 밝아진 곳을 모두 재서, 점으로 인정한 것과 인정하지 않은 것(이유 포함)을 돌려준다.
 
     on: 점을 켠 사진, offs: 끈 사진 목록 (켜기 바로 앞과 뒤). 모두 combine_frames()로 합친 흑백 사진.
         앞·뒤 사진 모두보다 밝아진 곳만 본다. 도중에 들어와서 계속 있는 물체(공·사람)가 걸러진다.
@@ -220,31 +231,50 @@ def find_marker(on: np.ndarray, offs, diameter_range: tuple[float, float]) -> Fi
     needed = max(MIN_CONTRAST, NOISE_FACTOR * _noise_level(difference))
     low, high = diameter_range
 
-    good, wrong_size = [], False
+    candidates = []
     for box in _boxes(smooth > needed / 2, low / 2):
         if max(box[2:]) > high * 3:
             continue  # 사람 몸·다리처럼 아주 큰 것
         spot = _measure(difference, box, use_ring=False)
-        if spot is None or spot.contrast < needed or spot.roundness < MIN_ROUNDNESS:
+        if spot is None:
             continue
-        if low <= spot.diameter_px <= high:
-            good.append(spot)
+        if spot.contrast < needed:
+            reason = TOO_DIM
+        elif spot.roundness < MIN_ROUNDNESS:
+            reason = BAD_SHAPE
+        elif not low <= spot.diameter_px <= high:
+            reason = BAD_SIZE
         else:
-            wrong_size = True
+            reason = None
+        candidates.append(Candidate(spot, reason))
+    return candidates
+
+
+def find_marker(on: np.ndarray, offs, diameter_range: tuple[float, float]) -> FindResult:
+    """켠 사진과 끈 사진을 비교해 점 하나를 찾는다 (자동). 점다운 곳이 딱 하나일 때만 성공이다.
+
+    넣는 값은 find_candidates()와 같다.
+    """
+    candidates = find_candidates(on, offs, diameter_range)
+    good = [c.spot for c in candidates if c.reason is None]
     if len(good) == 1:
         return FindResult(spot=good[0])
     if good:
         return FindResult(reason=AMBIGUOUS)
+    # 어둡거나 둥글지 않은 것은 점이 아니라 잡티·사람일 때가 많아서 '못 찾음'으로 알린다
+    wrong_size = any(c.reason == BAD_SIZE for c in candidates)
     return FindResult(reason=BAD_SIZE if wrong_size else NOT_FOUND)
 
 
 def snap_to_marker(
-    image: np.ndarray, click, diameter_range: tuple[float, float], search_radius: float | None = None
+    image: np.ndarray, click, diameter_range: tuple[float, float], search_radius: float | None = None,
+    off: np.ndarray | None = None,
 ) -> FindResult:
     """클릭한 곳 근처의 흰 점을 찾는다. 못 찾으면 부르는 쪽이 클릭한 위치를 그대로 쓴다.
 
     image: 점이 켜진 사진 (combine_frames()로 합친 흑백). click: (x, y).
     search_radius: 점 중심이 클릭에서 이 거리(px) 안에 있어야 한다. 생략하면 점 지름 범위의 최댓값.
+    off: 점을 끈 사진. 주면 켠 사진에서 빼서 그림자·주름·공을 지우고 찾는다 (훨씬 정확하므로 되도록 준다).
     점처럼 보이는 것이 여러 개면, 클릭한 곳이 그중 하나의 안쪽일 때만 그 점으로 정한다.
     """
     low, high = diameter_range
@@ -255,6 +285,8 @@ def snap_to_marker(
     x1, y1 = min(image.shape[1], int(cx + margin) + 1), min(image.shape[0], int(cy + margin) + 1)
     if x1 - x0 < low or y1 - y0 < low:
         return FindResult(reason=NOT_FOUND)
+    if off is not None:
+        image = _brighter_than(image, off)
     patch = image[y0:y1, x0:x1]
     smooth = cv2.GaussianBlur(patch, (5, 5), 0)
     base, top = float(np.median(smooth)), float(smooth.max())
@@ -266,9 +298,10 @@ def snap_to_marker(
         for box in _boxes(smooth > level, low / 2):
             if max(box[2:]) > high * 1.5:
                 continue
-            spot = _measure(patch, box, use_ring=True)
-            # 수동은 끈 사진이 없어 덜 확실하므로 더 둥글어야 한다 (못 찾으면 사용자가 클릭한 위치를 쓰면 된다)
-            if spot is None or spot.contrast < needed or not spot.is_round:
+            spot = _measure(patch, box, use_ring=off is None)
+            # 끈 사진이 없으면 덜 확실하므로 더 둥글어야 한다 (못 찾으면 사용자가 클릭한 위치를 쓰면 된다)
+            least_round = GOOD_ROUNDNESS if off is None else MIN_ROUNDNESS
+            if spot is None or spot.contrast < needed or spot.roundness < least_round:
                 continue
             spot.x += x0
             spot.y += y0

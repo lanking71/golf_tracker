@@ -163,11 +163,12 @@ def dot_warnings(
 ) -> list[str]:
     """찾은 점들의 모양과 크기를 검사해 경고 코드 목록을 돌려준다 (저장은 막지 않는다).
 
-    spots: {점 번호: MarkerSpot}, corners: compute_mat_corners()가 계산한 매트 끝점.
+    spots: {점 번호: MarkerSpot} (클릭 위치를 그대로 쓴 점은 잰 값이 없으므로 빼고 준다), corners: compute_mat_corners()가 계산한 매트 끝점.
     점 4개로 만든 변환표는 언제나 딱 맞아서, 엉뚱한 것을 점으로 골라도 계산으로는 알 수 없다.
     그래서 계산한 매트 위에 지름 80mm 원을 그렸을 때의 크기와 실제로 찾은 크기를 비교한다.
     """
     warnings = []
+    markers = [m for m in markers if m["no"] in spots]
     if any(not spots[m["no"]].is_round for m in markers):
         warnings.append(DOT_NOT_ROUND)
     ends_mm = [(0, 0), (mat_width_mm, 0), (mat_width_mm, mat_height_mm), (0, mat_height_mm)]

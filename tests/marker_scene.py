@@ -54,7 +54,7 @@ class Scene:
         """비스듬한 그림자. 원래 있던 빛만 어두워지고, 프로젝터 빛은 그대로 비친다."""
         xs, ys = self._grid()
         edge = (xs - self.width * offset) + slope * (ys - self.height / 2)
-        self.base *= (1 - darkness / (1 + np.exp(-edge / 4)))[..., None]
+        self.base *= (1 - darkness / (1 + np.exp(np.clip(-edge / 4, -50, 50))))[..., None]
 
     def add_wrinkles(self, period_px=45, depth=0.2):
         """매트 주름: 물결 모양으로 밝기와 되비추는 정도가 함께 변한다."""
