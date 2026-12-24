@@ -46,6 +46,8 @@ class MarkerLink:
         self.manual_allowed = False
         # 홀컵과 겹치거나 가까운 점들 (진행 중일 때만. 화면이 보여 준다)
         self.hole_warnings: list[HoleNear] = []
+        # 마지막으로 끝난 결과: {"saved", "by", "reason", "at"(시각)}. 화면이 왜 끝났는지 보여 준다
+        self.last_end: dict | None = None
 
     @property
     def active(self) -> bool:
@@ -119,6 +121,27 @@ class MarkerLink:
             # 렌즈 설정 등을 바꾼 직후, 다음 사진이 오기 전에 저장을 누른 경우도 막는다
             self.session.cancel(time.time(), by="engine", reason=PROCESSING_CHANGED)
         return self.session.command(message, time.time() if now is None else now)
+
+    def press(self, kind: str, now: float | None = None) -> str | None:
+        """엔진 화면의 버튼 (사람이 누름): "SAVE", "RETRY", "MANUAL", "CANCEL". 반환: None = 됨, 글자 = 거절 이유.
+
+        게임 명령과 같은 규칙이고, END에는 by="user"로 나간다. 저장하다 오류가 나면 예외를 그대로 올린다.
+        """
+        if not self.active:
+            return "no_session"
+        now = time.time() if now is None else now
+        session = self.session
+        if not self._same_processing():
+            session.cancel(now, by="engine", reason=PROCESSING_CHANGED)
+        logger.info("마커: 엔진 화면에서 %s 버튼을 누름", kind)
+        try:
+            if kind == "SAVE":
+                return session.save(now, by="user")
+            if kind == "CANCEL":
+                return session.cancel(now, by="user")
+            return {"RETRY": session.retry, "MANUAL": session.manual}[kind](now)
+        finally:
+            self.flush()
 
     # ------------------------------------------------------------------
     # 진행 (엔진이 부른다)
@@ -218,6 +241,7 @@ class MarkerLink:
                     spot if spot is not None else f"({marker['x_px']}, {marker['y_px']})px 클릭한 위치"
                 ))
         elif kind == "END":
+            self.last_end = {key: event[key] for key in ("saved", "by", "reason")} | {"at": time.time()}
             logger.info(
                 "마커 캘리브레이션 끝 (세션 %d): %s", session.session_id,
                 "저장함" if event["saved"] else f"저장하지 않음 - {event['reason']}, 기존 캘리브레이션 유지",

@@ -127,6 +127,7 @@ from src.static_objects import hole_numbers_mm
 from src.tracker import TrackerState
 from src.voice import VoiceAnnouncer
 from src.ui.camera_label import CameraLabel
+from src.ui.marker_panel import MarkerPanel, draw_markers, end_text, guide_html, hint_html
 from src.ui.mat_view import MatView
 from src.ui.records_dialog import RecordsDialog
 from src.ui.settings_dialog import SettingsDialog
@@ -621,6 +622,21 @@ class MainWindow(QMainWindow):
             )
             layout.addWidget(button)
             self._buttons[name] = button
+            if name == "캘리브레이션":
+                # 마커 캘리브레이션은 게임이 시작한다는 안내 (끝난 뒤에는 지난 결과도 보여 준다)
+                self.marker_hint = QLabel(hint_html(None))
+                self.marker_hint.setObjectName("hint")
+                self.marker_hint.setWordWrap(True)
+                layout.addWidget(self.marker_hint)
+
+        # 마커 캘리브레이션 중에만 보이는 안내와 버튼 (그동안 평소 버튼은 숨긴다)
+        self.marker_panel = MarkerPanel(self.engine.marker)
+        self.marker_panel.message.connect(self._show_temporary_status)
+        self.marker_panel.pressed.connect(self._update_calibration_guide)
+        self.marker_panel.hide()
+        layout.addWidget(self.marker_panel, 100)  # 아래 빈자리(addStretch)보다 먼저 자리를 받게
+        self._marker_shown = False
+        self._marker_end_until = 0.0  # 이 시각(time.monotonic)까지 상태 배지에 끝난 결과를 보여 준다
 
         # 23단계: 캘리브레이션 중에만 보이는 버튼들 (상태 전환이 아니라 모서리 지정 보조 동작)
         #   - 이 모서리로 확정 / 직접 지정: 자동 검출 '제안'이 떠 있을 때만
@@ -717,6 +733,8 @@ class MainWindow(QMainWindow):
         - 아직 4점 미만: 매트 모서리로 등록한다. 4번째 점을 찍으면 엔진이 모양을 검사해서
           괜찮으면 원근 변환 행렬을 만들어 저장하고, 이상하면 저장하지 않고 이유를 남긴다.
         """
+        if self.engine.marker.active:
+            return  # 마커 캘리브레이션 중에는 화면을 클릭해도 아무것도 바뀌지 않는다
         if self._pick_mode:
             self._pick_color_at(x, y)
             return
@@ -1200,8 +1218,45 @@ class MainWindow(QMainWindow):
         # 41단계: 4점이 저장되면 '시작 위치 등록'·'홀컵 지정'이 바로 눌리도록 버튼 상태도 맞춘다
         self._update_button_states()
 
+    def _update_marker_view(self) -> None:
+        """마커 캘리브레이션이 시작되거나 끝났으면 오른쪽 버튼들을 바꾸고, 진행 중이면 안내를 고친다."""
+        marker = self.engine.marker
+        if marker.active != self._marker_shown:
+            self._marker_shown = marker.active
+            if marker.active:
+                # 하던 일(홀컵·시작 구역 지정, 색 잡기, 모서리 끌기)은 저장하지 않고 끝낸다
+                if self._edit_mode is not None:
+                    self._exit_edit("마커 캘리브레이션을 시작해서 지정을 취소했습니다")
+                if self._pick_mode:
+                    self._cancel_color_pick()
+                self._drag_index = self._drag_point = None
+                self.magnifier.hide()
+            # 숨길 것을 먼저 숨긴다 (둘 다 보이는 순간이 있으면 자리가 모자라 창이 커진다)
+            if not marker.active:
+                self.marker_panel.hide()
+            for widget in (*self._buttons.values(), self.marker_hint, self.hole_edit_button, self.stats_label):
+                widget.setVisible(not marker.active)
+            if marker.active:
+                self.marker_panel.show()
+            self.marker_hint.setText(hint_html(marker.last_end))
+            # 끝난 직후에는 상태 알림이 여러 번 와서 배지가 덮이므로, 정한 시각까지 결과를 유지한다
+            self._marker_end_until = 0.0 if marker.active else time.monotonic() + NOT_DETECTED_MESSAGE_DURATION_MS / 1000
+            QTimer.singleShot(NOT_DETECTED_MESSAGE_DURATION_MS + 50, self._update_status_badge)
+        if marker.active:
+            self.marker_panel.refresh()
+
     def _update_calibration_guide(self) -> None:
         """캘리브레이션 안내 띠와 보조 버튼(확정/직접 지정/다시 지정)을 지금 상태에 맞게 보여준다."""
+        self._update_marker_view()
+        if self.engine.marker.active:
+            for button in self._calibration_buttons.values():
+                button.hide()
+            text = guide_html(self.engine.marker.session)
+            if self.guide_label.text() != text:
+                self.guide_label.setText(text)
+            if self.guide_label.isHidden():
+                self.guide_label.show()
+            return
         calibrating = self.tracker.shown_state == TrackerState.CALIBRATING
         has_proposal = calibrating and self.engine.calibration_proposal is not None
         self._calibration_buttons["이 모서리로 확정"].setVisible(has_proposal)
@@ -1292,6 +1347,8 @@ class MainWindow(QMainWindow):
         frame = self._last_drawn_frame
         scale = self.camera_label.display_scale()
         magnifier_on = self.tracker.shown_state == TrackerState.CALIBRATING or self._pick_mode
+        if self.engine.marker.active:
+            magnifier_on = False  # 클릭할 것이 없다
         if not magnifier_on or point is None or frame is None or not scale:
             self.magnifier.hide()
             return
@@ -1379,6 +1436,10 @@ class MainWindow(QMainWindow):
                 text += f" ({self.tracker.shown_finish_reason} - {self.tracker.shown_finish_hole}번 컵)"
             else:
                 text += f" ({self.tracker.shown_finish_reason})"
+        elif self.engine.marker.active:
+            text = "상태: 마커 캘리브레이션 중"
+        elif time.monotonic() < self._marker_end_until and self.engine.marker.last_end is not None:
+            text = f"상태: {end_text(self.engine.marker.last_end)}"
         elif self.tracker.shown_state == TrackerState.CALIBRATING:
             count = len(self.calibration.corners)
             if count < 4:
@@ -1404,7 +1465,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "hole_edit_button"):
             self.hole_edit_button.setEnabled(not editing and self.calibration.is_calibrated() and not busy)
         if hasattr(self, "rotate_button"):
-            self.rotate_button.setEnabled(not editing and self.tracker.shown_state not in (TrackerState.ARMED, TrackerState.TRACKING))
+            self.rotate_button.setEnabled(not editing and not self.engine.marker.active and self.tracker.shown_state not in (TrackerState.ARMED, TrackerState.TRACKING))
 
     def _update_start_point_label(self) -> None:
         """등록된 시작점 좌표를 배지에 표시한다. 없으면 '-'."""
@@ -1746,7 +1807,7 @@ class MainWindow(QMainWindow):
             self.camera_label.setPixmap(self._frame_to_pixmap(raw_frame, self.camera_label.size()))
             return
 
-        if result.paused and self._preview_hsv is not None:
+        if result.paused and self._preview_hsv is not None and not self.engine.marker.active:
             # 튜닝 중에는 원본 대신 마스크(검출 영역이 흰색)를 보여준다.
             lower, upper = self._preview_hsv
             mask = build_mask(raw_frame, lower, upper)
@@ -1791,6 +1852,8 @@ class MainWindow(QMainWindow):
         화면 표시만 바꾸고 엔진(공 검출)은 그대로 원본을 쓴다. 그 밖의 때는 원본을 그대로 돌려준다.
         """
         wants = self.tracker.shown_state == TrackerState.CALIBRATING or self._edit_mode is not None
+        if self.engine.marker.active:
+            wants = False  # 켜고 끄는 점이 평균에 섞여 흐려진다. 지금 비치는 그대로 보여 준다
         if not wants:
             self._clean_acc = None
             return frame
@@ -1814,6 +1877,11 @@ class MainWindow(QMainWindow):
         if self._show_grid:
             # 격자선은 가장 먼저(맨 아래에) 그려서 공·모서리 표시를 가리지 않게 한다
             self._draw_grid(frame)
+
+        if self.engine.marker.active:
+            # 마커 캘리브레이션 중: 지금까지의 테두리·시작 구역은 그리지 않고, 이번에 찾은 것만 보여준다 (헷갈리지 않게)
+            draw_markers(frame, self.engine.marker.session)
+            return frame
 
         corners = list(self.calibration.corners)
         if self._drag_index is not None and self._drag_point is not None and len(corners) == 4:
@@ -2223,6 +2291,7 @@ class MainWindow(QMainWindow):
         self.camera_label.setText(CAMERA_NOT_CONNECTED_TEXT)
         self.fps_label.setText("FPS: -")
         self.coord_label.setText("좌표: -")
+        self._update_marker_view()  # 카메라가 끊겨도 마커 캘리브레이션의 남은 시간은 계속 줄어든다
         self._last_frame_time = None
         self._fps = 0.0
 

@@ -134,6 +134,18 @@ class MarkerSession:
             return None
         return next(m["no"] for m in self.markers if m["no"] not in self.points)
 
+    @property
+    def searching(self) -> int | None:
+        """자동에서 지금 찾고 있는 점 번호. 찾는 중이 아니면 None (앞뒤의 끈 사진을 찍는 때도 그 점을 찾는 중으로 본다)."""
+        if self.mode != AUTO or self.phase not in (Phase.WAIT_SHOWN, Phase.COLLECT):
+            return None
+        done = self.points.keys() | self.failures.keys()
+        return next((m["no"] for m in self.markers if m["no"] not in done), None)
+
+    def seconds_left(self, now: float) -> float:
+        """지금 기다리는 것의 남은 시간(초). 화면에 보여 주는 데 쓴다."""
+        return max(0.0, self._deadline - now)
+
     def take_events(self) -> list[dict]:
         """게임에 보낼 메시지를 순서대로 꺼낸다 (꺼낸 것은 비워진다)."""
         events, self._events = self._events, []

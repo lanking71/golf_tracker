@@ -75,6 +75,15 @@ QLabel#magnifier {
     background-color: black;
 }
 
+/* 작은 안내 글 (마커 캘리브레이션은 게임에서 시작 등) */
+QLabel#hint {
+    background-color: #1F4A38;
+    color: white;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 13px;
+}
+
 /* 설정창의 구역 제목 (예: 렌즈 왜곡 보정) */
 QLabel#section {
     font-size: 15px;
