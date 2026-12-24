@@ -215,6 +215,8 @@ class Tracker:
         # 궤적이 놓인 공으로 넘어가지 않게 하는 검사 두 가지 (엔진이 쓴다. false로 끌 수 있다)
         self.side_jump_check = bool(loaded.get("side_jump_check", True))
         self.pre_putt_photo_check = bool(loaded.get("pre_putt_photo_check", True))
+        # 비춘 그림 위의 공을 앞서 찍은 사진과 비교해 찾는다 (엔진의 _find_on_picture)
+        self.picture_ball_check = bool(loaded.get("picture_ball_check", True))
         self.max_launch_speed_mm_s = _number_setting(
             loaded, "max_launch_speed_mm_s", DEFAULT_MAX_LAUNCH_SPEED_MM_S
         )

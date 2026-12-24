@@ -86,7 +86,8 @@
         "short_track_min_distance_mm": 300,
         "max_launch_speed_mm_s": 5500,
         "side_jump_check": true,
-        "pre_putt_photo_check": true
+        "pre_putt_photo_check": true,
+        "picture_ball_check": true
     },
     "search": {
         "enabled": true,
